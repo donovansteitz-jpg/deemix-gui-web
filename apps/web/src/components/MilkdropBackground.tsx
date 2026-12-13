@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { MilkdropRenderer, average, drawFallback, type Bands } from './Visualizer';
+import { MilkdropRenderer, PixelScale, average, drawFallback, initialPixelScale, type Bands } from './Visualizer';
 
 export interface MilkdropBackgroundProps {
   getAnalyser: () => AnalyserNode | null;
@@ -26,10 +26,12 @@ export function MilkdropBackground({ getAnalyser, paused }: MilkdropBackgroundPr
       renderer = null;
     }
 
+    const scale = new PixelScale(initialPixelScale());
     const resize = (): void => {
       const rect = canvas.getBoundingClientRect();
-      canvas.width = Math.max(2, Math.round(rect.width * 0.75));
-      canvas.height = Math.max(2, Math.round(rect.height * 0.75));
+      const size = scale.canvasSize(rect.width, rect.height);
+      canvas.width = size.width;
+      canvas.height = size.height;
       if (renderer) {
         try {
           renderer.resize(canvas.width, canvas.height);
@@ -89,8 +91,10 @@ export function MilkdropBackground({ getAnalyser, paused }: MilkdropBackgroundPr
       smoothed.level += (level - smoothed.level) * 0.15;
 
       const hue = (0.58 + time * 0.03 + smoothed.bass * 0.05) % 1;
+      const drawStart = performance.now();
       if (renderer) renderer.frame(time, smoothed, hue);
       else drawFallback(canvas, time, smoothed, hue);
+      if (scale.sample(performance.now() - drawStart, now)) resize();
     };
     frame = requestAnimationFrame(loop);
 

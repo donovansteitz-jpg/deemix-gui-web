@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ButterchurnVisualizer } from 'butterchurn';
 import type { ButterchurnPreset } from 'butterchurn-presets';
 import type { PlayerTrack } from '../player';
@@ -106,10 +106,87 @@ interface PresetEntry {
   preset: unknown;
 }
 
+/** The VHS and glitch filter remembers its last state here. */
+const VHS_KEY = 'deemix-gui.vhs-filter';
+
+function readVhs(): boolean {
+  try {
+    return window.localStorage.getItem(VHS_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
 /** Wait this long before the next preset, then change on the next beat. */
 const PRESET_INTERVAL_MS = 10_000;
 /** Seconds to blend from the old preset into the new one. */
 const PRESET_BLEND_SECONDS = 2.4;
+
+/** One drawn pixel covers this many screen pixels. Small devices use more. */
+const MIN_PIXEL_SCALE = 2;
+const MAX_PIXEL_SCALE = 4;
+/** A draw slower than this needs coarser pixels. */
+const SLOW_DRAW_MS = 10;
+/** A draw faster than this can use finer pixels. */
+const FAST_DRAW_MS = 3;
+/** Wait this long before the pixel scale changes again. */
+const SCALE_HOLD_MS = 4_000;
+
+/**
+ * Pixel doubling for the MilkDrop canvas. The shader draws into a small canvas
+ * and CSS stretches it to the window. Weak hardware draws 4x coarser pixels.
+ */
+export class PixelScale {
+  private current: number;
+  private total = 0;
+  private count = 0;
+  private since = performance.now();
+
+  constructor(start: number) {
+    this.current = Math.min(MAX_PIXEL_SCALE, Math.max(MIN_PIXEL_SCALE, Math.round(start)));
+  }
+
+  get value(): number {
+    return this.current;
+  }
+
+  /** Canvas size in pixels for a window size in CSS pixels. */
+  canvasSize(width: number, height: number): { width: number; height: number } {
+    return {
+      width: Math.max(2, Math.round(width / this.current)),
+      height: Math.max(2, Math.round(height / this.current)),
+    };
+  }
+
+  /** Keep the coarsest scale that still draws smoothly. True means it changed. */
+  sample(drawMs: number, now: number): boolean {
+    this.total += drawMs;
+    this.count += 1;
+    if (now - this.since < SCALE_HOLD_MS || this.count < 30) return false;
+    const average = this.total / this.count;
+    this.total = 0;
+    this.count = 0;
+    this.since = now;
+    if (average > SLOW_DRAW_MS && this.current < MAX_PIXEL_SCALE) {
+      this.current += 1;
+      return true;
+    }
+    if (average < FAST_DRAW_MS && this.current > MIN_PIXEL_SCALE) {
+      this.current -= 1;
+      return true;
+    }
+    return false;
+  }
+}
+
+/** Start at 2x on strong devices and at 4x on small ones. */
+export function initialPixelScale(): number {
+  const cores = navigator.hardwareConcurrency || 0;
+  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 0;
+  if ((cores > 0 && cores <= 2) || (memory > 0 && memory <= 2)) return 4;
+  if ((cores > 0 && cores <= 4) || (memory > 0 && memory <= 4)) return 3;
+  return MIN_PIXEL_SCALE;
+}
 
 /** A preset is usable only when it is an object with base values. */
 function isPreset(value: unknown): value is ButterchurnPreset {
@@ -570,6 +647,19 @@ export function Visualizer({
 }: VisualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
+  const [vhs, setVhs] = useState<boolean>(readVhs);
+
+  const toggleVhs = (): void => {
+    setVhs((value) => {
+      const next = !value;
+      try {
+        window.localStorage.setItem(VHS_KEY, next ? 'on' : 'off');
+      } catch {
+        // The choice still holds for this visit.
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -612,11 +702,12 @@ export function Visualizer({
       renderer = null;
     }
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const scale = new PixelScale(initialPixelScale());
     const resize = (): void => {
       const rect = canvas.getBoundingClientRect();
-      canvas.width = Math.max(2, Math.round(rect.width * dpr));
-      canvas.height = Math.max(2, Math.round(rect.height * dpr));
+      const size = scale.canvasSize(rect.width, rect.height);
+      canvas.width = size.width;
+      canvas.height = size.height;
       if (renderer) {
         try {
           renderer.resize(canvas.width, canvas.height);
@@ -673,8 +764,10 @@ export function Visualizer({
       smoothed.level += (level - smoothed.level) * 0.2;
 
       const hue = (0.58 + time * 0.05 + smoothed.bass * 0.05) % 1;
+      const drawStart = performance.now();
       if (renderer) renderer.frame(time, smoothed, hue);
       else drawFallback(canvas, time, smoothed, hue);
+      if (scale.sample(performance.now() - drawStart, now)) resize();
 
       frame = requestAnimationFrame(loop);
     };
@@ -688,8 +781,55 @@ export function Visualizer({
   }, [getAnalyser]);
 
   return (
-    <section className="visualizer" role="dialog" aria-modal="true" aria-label="Visualizer" ref={sectionRef}>
+    <section
+      className={`visualizer ${vhs ? 'is-vhs' : ''}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Visualizer"
+      ref={sectionRef}
+    >
       <canvas className="visualizer-canvas" ref={canvasRef} aria-hidden="true" />
+
+      {/* Cheap VHS look: flat overlays plus compositor-only movement. */}
+      <div className={`visualizer-vhs ${vhs ? 'is-on' : ''}`} aria-hidden="true">
+        <div className="visualizer-vhs-tint" />
+        <div className="visualizer-vhs-scan" />
+        <div className="visualizer-vhs-grain" />
+        <div className="visualizer-vhs-band" />
+        <div className="visualizer-vhs-tear" />
+        <div className="visualizer-vhs-flash" />
+      </div>
+
+      <button
+        className={`visualizer-setting visualizer-vhs-toggle ${vhs ? 'is-on' : ''}`}
+        type="button"
+        aria-pressed={vhs}
+        title="VHS and glitch filter over the MilkDrop field"
+        onClick={toggleVhs}
+      >
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false">
+          <rect
+            x="2.6"
+            y="6"
+            width="18.8"
+            height="12"
+            rx="2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+          />
+          <circle cx="8.4" cy="12.6" r="2.1" fill="none" stroke="currentColor" strokeWidth="1.6" />
+          <circle cx="15.6" cy="12.6" r="2.1" fill="none" stroke="currentColor" strokeWidth="1.6" />
+          <path
+            d="M4.9 18l2.1-3.2h10l2.1 3.2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+        <span>{vhs ? 'VHS on' : 'VHS off'}</span>
+      </button>
 
       <div className="visualizer-ui">
         <div className="visualizer-top">
