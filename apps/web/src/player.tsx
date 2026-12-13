@@ -132,6 +132,12 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Create the audio graph early so the visualizer can show presets before
+  // the first track starts.
+  useEffect(() => {
+    getAnalyser();
+  }, [getAnalyser]);
+
   // Load a new source when the current track changes.
   useEffect(() => {
     const audio = audioRef.current;

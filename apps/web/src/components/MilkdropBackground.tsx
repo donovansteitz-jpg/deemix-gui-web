@@ -21,7 +21,7 @@ export function MilkdropBackground({ getAnalyser, paused }: MilkdropBackgroundPr
     if (!canvas) return;
     let renderer: MilkdropRenderer | null = null;
     try {
-      renderer = new MilkdropRenderer(canvas);
+      renderer = new MilkdropRenderer(canvas, getAnalyser);
     } catch {
       renderer = null;
     }
@@ -75,8 +75,9 @@ export function MilkdropBackground({ getAnalyser, paused }: MilkdropBackgroundPr
 
       if (level > 0.02) lastSignal = now;
       if (now - lastSignal > 1500) {
-        // A slow synthetic beat keeps the theme alive when nothing plays.
-        bass = 0.24 + 0.2 * Math.sin(time * 1.6) ** 2;
+        // A synthetic kick keeps the presets moving when nothing plays.
+        const pulse = Math.max(0, Math.sin(time * Math.PI * 4)) ** 6;
+        bass = 0.22 + 0.46 * pulse;
         mid = 0.18 + 0.16 * Math.sin(time * 2.7 + 1.3) ** 2;
         treble = 0.14 + 0.14 * Math.sin(time * 4.1 + 2.1) ** 2;
         level = 0.24 + 0.1 * Math.sin(time * 1.3) ** 2;

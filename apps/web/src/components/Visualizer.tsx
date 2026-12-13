@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react';
+import type { ButterchurnVisualizer } from 'butterchurn';
+import type { ButterchurnPreset } from 'butterchurn-presets';
 import type { PlayerTrack } from '../player';
 import { Cover } from '../ui';
 
@@ -99,6 +101,25 @@ export interface Bands {
   level: number;
 }
 
+interface PresetEntry {
+  name: string;
+  preset: unknown;
+}
+
+/** Wait this long before the next preset, then change on the next beat. */
+const PRESET_INTERVAL_MS = 10_000;
+/** Seconds to blend from the old preset into the new one. */
+const PRESET_BLEND_SECONDS = 2.4;
+
+/** Keep only the presets rated 5 of 5, in a stable order. */
+function topRatedPresets(presets: Record<string, ButterchurnPreset>): PresetEntry[] {
+  return Object.entries(presets)
+    .map(([name, preset]) => ({ name, preset, rating: Number(preset.baseVals?.rating) || 0 }))
+    .filter((entry) => entry.rating >= 5)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(({ name, preset }) => ({ name, preset }));
+}
+
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) throw new Error('Cannot create the shader.');
@@ -131,8 +152,8 @@ function buildProgram(gl: WebGL2RenderingContext, vertexSource: string, fragment
   return program;
 }
 
-/** Ping-pong framebuffer feedback, the core of the MilkDrop look. */
-export class MilkdropRenderer {
+/** Ping-pong framebuffer feedback, the old MilkDrop-style look. */
+class FeedbackRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly canvas: HTMLCanvasElement;
   private readonly feedback: WebGLProgram;
@@ -255,6 +276,124 @@ export class MilkdropRenderer {
     this.targets.length = 0;
     gl.deleteProgram(this.feedback);
     gl.deleteProgram(this.display);
+  }
+}
+
+/**
+ * Plays the best-rated MilkDrop presets through Butterchurn and changes preset
+ * on a beat. If Butterchurn cannot start, the old feedback shader takes over.
+ */
+export class MilkdropRenderer {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly getAnalyser: () => AnalyserNode | null;
+  private visualizer: ButterchurnVisualizer | null = null;
+  private fallback: FeedbackRenderer | null = null;
+  private presets: PresetEntry[] = [];
+  private presetIndex = -1;
+  private startup: Promise<void> | null = null;
+  private failed = false;
+  private disposed = false;
+  private width = 0;
+  private height = 0;
+  private beatFloor = 0;
+  private lastBeat = 0;
+  private lastChange = 0;
+
+  constructor(canvas: HTMLCanvasElement, getAnalyser: () => AnalyserNode | null) {
+    this.canvas = canvas;
+    this.getAnalyser = getAnalyser;
+  }
+
+  private start(): void {
+    if (this.startup || this.visualizer || this.failed) return;
+    const analyser = this.getAnalyser();
+    if (!analyser) return;
+    const context = analyser.context as AudioContext;
+    this.startup = Promise.all([import('butterchurn'), import('butterchurn-presets')])
+      .then(([butterchurn, presetPack]) => {
+        if (this.disposed) return;
+        const entries = topRatedPresets(presetPack.default.getPresets());
+        if (entries.length === 0) throw new Error('No top-rated presets found.');
+        const visualizer = butterchurn.default.createVisualizer(context, this.canvas, {
+          width: Math.max(this.canvas.width, 2),
+          height: Math.max(this.canvas.height, 2),
+          pixelRatio: 1,
+        });
+        visualizer.connectAudio(analyser);
+        this.presets = entries;
+        this.visualizer = visualizer;
+        if (this.width > 0 && this.height > 0) {
+          visualizer.setRendererSize(this.width, this.height);
+        }
+        this.showNextPreset(0);
+        this.lastChange = performance.now();
+      })
+      .catch((reason: unknown) => {
+        console.warn('MilkDrop presets could not start. The old look is used instead.', reason);
+        this.failed = true;
+        this.useFallback();
+      })
+      .finally(() => {
+        this.startup = null;
+      });
+  }
+
+  private useFallback(): void {
+    if (this.fallback) return;
+    try {
+      this.fallback = new FeedbackRenderer(this.canvas);
+      if (this.width > 0 && this.height > 0) this.fallback.resize(this.width, this.height);
+    } catch {
+      this.fallback = null;
+    }
+  }
+
+  /** Move to the next top-rated preset and blend into it. */
+  private showNextPreset(blend: number): void {
+    const visualizer = this.visualizer;
+    if (!visualizer || this.presets.length === 0) return;
+    this.presetIndex = (this.presetIndex + 1) % this.presets.length;
+    const entry = this.presets[this.presetIndex];
+    if (!entry) return;
+    visualizer.loadPreset(entry.preset, blend);
+  }
+
+  /** Change preset on a bass peak, about once every ten seconds. */
+  private trackBeat(now: number, bass: number): void {
+    this.beatFloor += (bass - this.beatFloor) * 0.01;
+    const threshold = Math.max(0.06, this.beatFloor * 1.1);
+    if (bass < threshold || now - this.lastBeat < 280) return;
+    this.lastBeat = now;
+    if (now - this.lastChange < PRESET_INTERVAL_MS) return;
+    this.lastChange = now;
+    this.showNextPreset(PRESET_BLEND_SECONDS);
+  }
+
+  resize(width: number, height: number): void {
+    this.width = width;
+    this.height = height;
+    this.visualizer?.setRendererSize(width, height);
+    this.fallback?.resize(width, height);
+  }
+
+  frame(time: number, bands: Bands, hue: number): void {
+    if (this.visualizer) {
+      this.visualizer.render();
+      this.trackBeat(time * 1000, bands.bass);
+      return;
+    }
+    if (this.fallback) {
+      this.fallback.frame(time, bands, hue);
+      return;
+    }
+    if (!this.failed) this.start();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.fallback?.dispose();
+    this.fallback = null;
+    this.visualizer = null;
   }
 }
 
@@ -408,7 +547,7 @@ export function Visualizer({
     if (!canvas) return;
     let renderer: MilkdropRenderer | null = null;
     try {
-      renderer = new MilkdropRenderer(canvas);
+      renderer = new MilkdropRenderer(canvas, getAnalyser);
     } catch {
       renderer = null;
     }
@@ -460,8 +599,9 @@ export function Visualizer({
 
       if (level > 0.02) lastSignal = now;
       if (now - lastSignal > 1500) {
-        // A slow synthetic beat keeps the field alive while the audio is blocked.
-        bass = 0.26 + 0.24 * Math.sin(time * 2.1) ** 2;
+        // A synthetic kick keeps the presets moving while the audio is blocked.
+        const pulse = Math.max(0, Math.sin(time * Math.PI * 4)) ** 6;
+        bass = 0.24 + 0.5 * pulse;
         mid = 0.2 + 0.18 * Math.sin(time * 3.4 + 1.3) ** 2;
         treble = 0.16 + 0.16 * Math.sin(time * 5.2 + 2.1) ** 2;
         level = 0.28 + 0.12 * Math.sin(time * 1.7) ** 2;
@@ -507,7 +647,7 @@ export function Visualizer({
             <span>Back</span>
           </button>
           <div className="visualizer-top-right">
-            <span className="visualizer-tag">Visualizer · MilkDrop style</span>
+            <span className="visualizer-tag">Visualizer · Top rated MilkDrop presets</span>
             <button
               className={`visualizer-setting ${background ? 'is-on' : ''}`}
               type="button"
