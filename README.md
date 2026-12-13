@@ -21,6 +21,24 @@ python3 -m venv ~/.local/venvs/deemix
 ln -sf ~/.local/venvs/deemix/bin/deemix ~/.local/bin/deemix
 ```
 
+## Desktop app
+
+The app in `apps/desktop` is an Electron window around the same web page. It carries its own deemix, Python and ffmpeg, so the installed app needs no Python, pip or deemix on the machine.
+
+```sh
+pnpm desktop        # build and run it
+pnpm desktop:pack   # Linux program folder, in apps/desktop/release
+```
+
+Build each installer on its own system, because PyInstaller packs the machine it runs on:
+
+```sh
+pnpm --filter @deemix-gui-web/desktop dist:win
+pnpm --filter @deemix-gui-web/desktop dist:mac
+```
+
+Both commands first run `scripts/build-runtime.mjs`. It downloads a standalone Python, installs deemix into it, packs the two with PyInstaller, and adds a static ffmpeg. The result is in `apps/desktop/runtime` and electron-builder copies it into the app.
+
 ## Install
 
 ```sh

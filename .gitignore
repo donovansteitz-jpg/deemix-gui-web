@@ -9,5 +9,8 @@ coverage/
 data/
 apps/desktop/server/
 apps/desktop/release/
+# Built by apps/desktop/scripts/build-runtime.mjs, not source code.
+apps/desktop/.cache/
+apps/desktop/runtime/
 /*.png
 /*.mp3

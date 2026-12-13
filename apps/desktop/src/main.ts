@@ -43,6 +43,32 @@ function serverEntry(): string {
   return path.join(here, '..', 'server', 'index.mjs');
 }
 
+/** The bundled deemix, Python and ffmpeg, inside the app bundle or the workspace. */
+function runtimeDir(): string {
+  if (app.isPackaged) return path.join(process.resourcesPath, 'runtime');
+  return path.join(here, '..', 'runtime');
+}
+
+/**
+ * Point the server at the deemix that the app carries, and put the bundled
+ * ffmpeg on PATH so deemix and the app find it. A development checkout may
+ * have no runtime yet: then the server uses the deemix on PATH as before.
+ */
+function bundledToolsEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  const deemix = path.join(runtimeDir(), 'deemix', process.platform === 'win32' ? 'deemix.exe' : 'deemix');
+  if (existsSync(deemix)) {
+    env.DEEMIX_BIN = deemix;
+  } else {
+    console.warn(`[desktop] no bundled deemix at ${deemix}; using the deemix on PATH`);
+  }
+  const ffmpegDir = path.join(runtimeDir(), 'bin');
+  if (existsSync(ffmpegDir)) {
+    env.PATH = `${ffmpegDir}${path.delimiter}${process.env.PATH ?? ''}`;
+  }
+  return env;
+}
+
 /** Stop the server at once. Used when start-up fails. */
 function hardExit(code: number): void {
   stopping = true;
@@ -87,6 +113,7 @@ function startServer(): Promise<string> {
   const child = spawn(process.execPath, [entry], {
     env: {
       ...process.env,
+      ...bundledToolsEnv(),
       ELECTRON_RUN_AS_NODE: '1',
       PORT: String(port),
       HOST: '127.0.0.1',

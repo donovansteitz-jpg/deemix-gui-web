@@ -15,6 +15,9 @@ extraResources:
     to: server
   - from: ../web/dist
     to: web/dist
+  # deemix with its own Python, plus ffmpeg. Made by scripts/build-runtime.mjs.
+  - from: runtime
+    to: runtime
   - from: ../../LICENSE
     to: LICENSE
 
