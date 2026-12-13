@@ -1,0 +1,550 @@
+import { existsSync } from 'node:fs';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { BrowserArlError, findBrowserArl } from './config/browserArl.js';
+import { parseSettingsPatch, type ConfigStore } from './config/store.js';
+import { DeezerApi, DeezerError } from './deezer/client.js';
+import type { SearchType } from './deezer/types.js';
+import type { Library } from './library/library.js';
+import { QueueError, type QueueManager } from './queue/queueManager.js';
+import { ArchiveError, sendZip } from './queue/zip.js';
+import type { NewQueueItem } from './queue/types.js';
+import type { NewShare, ShareStore, SharedTrack } from './shares/store.js';
+
+export interface AppOptions {
+  store: ConfigStore;
+  queue: QueueManager;
+  deezer: DeezerApi;
+  library: Library;
+  shares: ShareStore;
+  webDistPath: string;
+}
+
+type AsyncHandler = (req: Request, res: Response) => Promise<void>;
+
+const asyncHandler =
+  (handler: AsyncHandler) =>
+  (req: Request, res: Response, next: NextFunction): void => {
+    handler(req, res).catch(next);
+  };
+
+const ALLOWED_HOSTS = ['deezer.com', 'deezer.page.link', 'deezer.link'];
+const SEARCH_TYPES: SearchType[] = ['all', 'track', 'album', 'artist', 'playlist'];
+const COVER_HOSTS = ['dzcdn.net', 'deezer.com'];
+/** Playlists are shared as links, so the limit only guards the JSON body. */
+const SHARE_TRACK_LIMIT = 500;
+
+function isDeezerUrl(value: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  return ALLOWED_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+}
+
+function readMeta(value: unknown, maxLength = 200): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  return text === '' ? undefined : text.slice(0, maxLength);
+}
+
+function readCover(value: unknown): string | undefined {
+  const text = readMeta(value, 600);
+  if (!text) return undefined;
+  try {
+    const url = new URL(text);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined;
+    const host = url.hostname.toLowerCase();
+    if (!COVER_HOSTS.some((allowed) => host === allowed || host.endsWith(`.${allowed}`))) {
+      return undefined;
+    }
+    return text;
+  } catch {
+    return undefined;
+  }
+}
+
+function readItems(body: unknown): { items: NewQueueItem[]; errors: string[] } {
+  const errors: string[] = [];
+  const payload =
+    body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const entries = Array.isArray(payload.items) ? payload.items : [];
+
+  if (entries.length === 0) {
+    return { items: [], errors: ['Provide "items" with at least one Deezer link.'] };
+  }
+  if (entries.length > 100) {
+    return { items: [], errors: ['Add no more than 100 links at a time.'] };
+  }
+
+  const items: NewQueueItem[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of entries) {
+    const record =
+      entry !== null && typeof entry === 'object' ? (entry as Record<string, unknown>) : null;
+    const rawUrl = record?.url;
+    if (typeof rawUrl !== 'string' || rawUrl.trim() === '') {
+      errors.push('Each item needs a Deezer URL.');
+      continue;
+    }
+    const url = rawUrl.trim();
+    if (!isDeezerUrl(url)) {
+      errors.push(`Not a Deezer link: ${url}`);
+      continue;
+    }
+    if (seen.has(url)) continue;
+    seen.add(url);
+
+    const item: NewQueueItem = { url };
+    const title = readMeta(record?.title);
+    const cover = readCover(record?.cover);
+    if (title) item.title = title;
+    if (cover) item.cover = cover;
+    items.push(item);
+  }
+
+  return { items, errors };
+}
+
+function readId(raw: string): number {
+  if (!/^\d{1,20}$/.test(raw)) throw new DeezerError('Invalid Deezer id.', 400);
+  return Number(raw);
+}
+
+export function createApp(options: AppOptions): express.Express {
+  const { store, queue, deezer, library, shares, webDistPath } = options;
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+
+  /* ------------------------------- auth ---------------------------------- */
+
+  const session = async (): Promise<{
+    loggedIn: boolean;
+    user: { id: number; name: string; picture: string | null; country: string | null } | null;
+    reason?: string;
+  }> => {
+    const arl = store.get().arl;
+    if (arl === '') return { loggedIn: false, user: null };
+    try {
+      return { loggedIn: true, user: await deezer.getAccount(arl) };
+    } catch (error) {
+      const reason =
+        error instanceof DeezerError ? error.message : 'Cannot check the Deezer session.';
+      return { loggedIn: false, user: null, reason };
+    }
+  };
+
+  app.get(
+    '/api/auth/session',
+    asyncHandler(async (_req, res) => {
+      res.json(await session());
+    }),
+  );
+
+  /** Check the ARL with Deezer, then keep it on the server. */
+  const completeLogin = async (arl: string, res: Response): Promise<void> => {
+    let user;
+    try {
+      user = await deezer.getAccount(arl, true);
+    } catch (error) {
+      if (error instanceof DeezerError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      throw error;
+    }
+
+    await store.setArl(arl);
+    res.json({ loggedIn: true, user });
+  };
+
+  app.post(
+    '/api/auth/login',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawArl = body.arl;
+      if (typeof rawArl !== 'string') {
+        res.status(400).json({ error: 'Provide the ARL as a string.' });
+        return;
+      }
+      const arl = rawArl.trim();
+      if (arl.length < 20 || arl.length > 400 || /\s/.test(arl)) {
+        res.status(400).json({ error: 'This does not look like a Deezer ARL token.' });
+        return;
+      }
+
+      await completeLogin(arl, res);
+    }),
+  );
+
+  app.post(
+    '/api/auth/login-from-browser',
+    asyncHandler(async (_req, res) => {
+      let arl: string;
+      try {
+        arl = await findBrowserArl();
+      } catch (error) {
+        if (error instanceof BrowserArlError) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        throw error;
+      }
+
+      await completeLogin(arl, res);
+    }),
+  );
+
+  app.post(
+    '/api/auth/logout',
+    asyncHandler(async (_req, res) => {
+      const current = store.get().arl;
+      if (current !== '') deezer.clearAccount(current);
+      await store.clearArl();
+
+      // Remove the copy we wrote for the CLI, but only when it is ours.
+      if (current !== '') {
+        const arlPath = path.join(store.get().deemixConfigDir, '.arl');
+        try {
+          const stored = (await fs.readFile(arlPath, 'utf8')).trim();
+          if (stored === current) await fs.unlink(arlPath);
+        } catch {
+          // No ARL file to clean up.
+        }
+      }
+
+      res.json({ loggedIn: false, user: null });
+    }),
+  );
+
+  /* ------------------------------ browsing ------------------------------- */
+
+  app.get(
+    '/api/browse/charts',
+    asyncHandler(async (_req, res) => {
+      res.json(await deezer.charts());
+    }),
+  );
+
+  app.get(
+    '/api/browse/search',
+    asyncHandler(async (req, res) => {
+      const query = typeof req.query.q === 'string' ? req.query.q : '';
+      const typeRaw = typeof req.query.type === 'string' ? req.query.type : 'all';
+      const type = SEARCH_TYPES.find((candidate) => candidate === typeRaw) ?? 'all';
+      const index = Number.parseInt(typeof req.query.index === 'string' ? req.query.index : '0', 10);
+      res.json(await deezer.search(query, type, Number.isFinite(index) ? index : 0));
+    }),
+  );
+
+  app.get(
+    '/api/browse/album/:id',
+    asyncHandler(async (req, res) => {
+      res.json(await deezer.album(readId(req.params.id)));
+    }),
+  );
+
+  app.get(
+    '/api/browse/artist/:id',
+    asyncHandler(async (req, res) => {
+      res.json(await deezer.artist(readId(req.params.id)));
+    }),
+  );
+
+  app.get(
+    '/api/browse/playlist/:id',
+    asyncHandler(async (req, res) => {
+      res.json(await deezer.playlist(readId(req.params.id)));
+    }),
+  );
+
+  app.get(
+    '/api/browse/playlists',
+    asyncHandler(async (_req, res) => {
+      const arl = store.get().arl;
+      if (arl === '') {
+        res.status(401).json({ error: 'Log in with your Deezer ARL to see your playlists.' });
+        return;
+      }
+      const account = await deezer.getAccount(arl);
+      res.json({ playlists: await deezer.userPlaylists(account.id) });
+    }),
+  );
+
+  /* ------------------------------ settings ------------------------------- */
+
+  app.get('/api/settings', (_req, res) => {
+    res.json(store.getPublic());
+  });
+
+  app.put(
+    '/api/settings',
+    asyncHandler(async (req, res) => {
+      const { patch, errors } = parseSettingsPatch(req.body as unknown);
+      if (errors.length > 0) {
+        res.status(400).json({ error: 'Invalid settings.', details: errors });
+        return;
+      }
+      await store.update(patch);
+      if (patch.downloadDir !== undefined) void library.scan();
+      res.json(store.getPublic());
+    }),
+  );
+
+  /* ------------------------------- library ------------------------------- */
+
+  app.get('/api/library', (_req, res) => {
+    res.json(library.snapshot());
+  });
+
+  app.post(
+    '/api/library/rescan',
+    asyncHandler(async (_req, res) => {
+      await library.scan();
+      res.json(library.snapshot());
+    }),
+  );
+
+  /** Send one saved song to the player. Express supports range requests, so seeking works. */
+  app.get('/api/library/:id/stream', (req, res) => {
+    const file = library.fileFor(req.params.id);
+    if (file === undefined) {
+      res.status(404).json({ error: 'This track is not in your library.' });
+      return;
+    }
+
+    res.sendFile(
+      file,
+      { acceptRanges: true, cacheControl: true, maxAge: '1h' },
+      (error) => {
+        if (!error) return;
+        if (!res.headersSent) {
+          res.status(404).json({ error: 'The file is gone from the download folder. Scan again.' });
+        } else {
+          res.destroy();
+        }
+      },
+    );
+  });
+
+  app.get(
+    '/api/library/:id/cover',
+    asyncHandler(async (req, res) => {
+      const cover = await library.coverFor(req.params.id);
+      if (cover === null) {
+        res.status(404).json({ error: 'This track has no cover.' });
+        return;
+      }
+      res.setHeader('Content-Type', cover.mime);
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.end(cover.data);
+    }),
+  );
+
+  /* -------------------------------- shares ------------------------------- */
+
+  /** Read the untrusted share body. Only Deezer links and display text are kept. */
+  const readShare = (body: unknown): { value: NewShare | null; errors: string[] } => {
+    const errors: string[] = [];
+    const payload =
+      body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const title = readMeta(payload.title);
+    if (!title) errors.push('The share needs a title.');
+
+    const rawTracks = Array.isArray(payload.tracks) ? payload.tracks : [];
+    if (rawTracks.length === 0) errors.push('The share needs at least one track.');
+    if (rawTracks.length > SHARE_TRACK_LIMIT) {
+      errors.push(`Share no more than ${SHARE_TRACK_LIMIT} tracks at a time.`);
+    }
+
+    const tracks: SharedTrack[] = [];
+    const seen = new Set<string>();
+    for (const entry of rawTracks.slice(0, SHARE_TRACK_LIMIT)) {
+      const record =
+        entry !== null && typeof entry === 'object' ? (entry as Record<string, unknown>) : null;
+      const url = typeof record?.url === 'string' ? record.url.trim() : '';
+      if (url === '' || !isDeezerUrl(url) || seen.has(url)) continue;
+      seen.add(url);
+      const item: SharedTrack = {
+        url,
+        title: readMeta(record?.title, 300) ?? url,
+        artist: readMeta(record?.artist, 300) ?? '',
+        cover: readCover(record?.cover) ?? null,
+      };
+      tracks.push(item);
+    }
+
+    if (tracks.length === 0) errors.push('The share needs at least one Deezer link.');
+    if (errors.length > 0 || !title) return { value: null, errors };
+
+    const value: NewShare = { title, tracks };
+    const creator = readMeta(payload.creator);
+    const cover = readCover(payload.cover);
+    if (creator) value.creator = creator;
+    if (cover) value.cover = cover;
+    return { value, errors };
+  };
+
+  /** Create a link that holds only Deezer track links. No audio leaves the server. */
+  app.post(
+    '/api/shares',
+    asyncHandler(async (req, res) => {
+      if (store.get().arl === '') {
+        res.status(401).json({ error: 'Log in before you share a playlist.' });
+        return;
+      }
+      const { value, errors } = readShare(req.body);
+      if (value === null) {
+        res.status(400).json({ error: 'Invalid share.', details: errors });
+        return;
+      }
+      res.status(201).json({ share: await shares.create(value) });
+    }),
+  );
+
+  /** Anyone with the link can read the list, even without a session. */
+  app.get('/api/shares/:id', (req, res) => {
+    const share = shares.get(req.params.id);
+    if (!share) {
+      res.status(404).json({ error: 'This share link is not valid.' });
+      return;
+    }
+    res.json({ share });
+  });
+
+  /* -------------------------------- queue -------------------------------- */
+
+  app.get('/api/queue', (_req, res) => {
+    res.json(queue.snapshot());
+  });
+
+  app.post('/api/queue', (req, res) => {
+    if (store.get().arl === '') {
+      res.status(401).json({ error: 'Log in with your Deezer ARL before adding downloads.' });
+      return;
+    }
+    const { items, errors } = readItems(req.body as unknown);
+    if (errors.length > 0) {
+      res.status(400).json({ error: 'Invalid download request.', details: errors });
+      return;
+    }
+    res.status(201).json({ items: queue.enqueue(items) });
+  });
+
+  app.post('/api/queue/pause', (_req, res) => {
+    res.json(queue.pause());
+  });
+
+  app.post('/api/queue/resume', (_req, res) => {
+    res.json(queue.resume());
+  });
+
+  app.post('/api/queue/clear-finished', (_req, res) => {
+    res.json({ removed: queue.clearFinished(), queue: queue.snapshot() });
+  });
+
+  app.post('/api/queue/:id/retry', (req, res) => {
+    res.json(queue.retry(req.params.id));
+  });
+
+  app.post('/api/queue/:id/cancel', (req, res) => {
+    res.json(queue.cancel(req.params.id));
+  });
+
+  app.delete('/api/queue/:id', (req, res) => {
+    queue.remove(req.params.id);
+    res.status(204).end();
+  });
+
+  /** Saved files that stay inside the download folder. */
+  const savedFiles = (id: string): { files: string[]; root: string } | null => {
+    const root = path.resolve(store.get().downloadDir);
+    const files = (queue.filesFor(id) ?? []).filter((file) => {
+      const relative = path.relative(root, file);
+      return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+    });
+    return files.length === 0 ? null : { files, root };
+  };
+
+  /** Send one saved file to the browser so the user can store it on their device. */
+  app.get(
+    '/api/queue/:id/file',
+    asyncHandler(async (req, res) => {
+      const saved = savedFiles(req.params.id);
+      const file = saved?.files.length === 1 ? saved.files[0] : undefined;
+      if (file === undefined) {
+        res.status(404).json({ error: 'This item has no single saved file.' });
+        return;
+      }
+
+      res.download(file, path.basename(file), (error) => {
+        if (!error) return;
+        if (!res.headersSent) {
+          res.status(404).json({ error: 'The file is gone. Check the download folder in settings.' });
+        }
+      });
+    }),
+  );
+
+  /** Send several saved files as one ZIP, so the user saves them with one tap. */
+  app.get(
+    '/api/queue/:id/archive',
+    asyncHandler(async (req, res) => {
+      const saved = savedFiles(req.params.id);
+      if (saved === null) {
+        res.status(404).json({ error: 'This item has no saved files yet.' });
+        return;
+      }
+
+      const title = queue.itemFor(req.params.id)?.title ?? path.basename(path.dirname(saved.files[0] ?? ''));
+      const base = title.replace(/[\\/:*?"<>|\r\n]+/g, '_').trim();
+      await sendZip(res, saved.root, saved.files, `${base || 'deemix'}.zip`);
+    }),
+  );
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Unknown API endpoint.' });
+  });
+
+  const indexFile = path.join(webDistPath, 'index.html');
+  if (existsSync(indexFile)) {
+    app.use(express.static(webDistPath, { index: false, maxAge: '1h' }));
+    app.get('*', (_req, res) => {
+      res.sendFile(indexFile);
+    });
+  } else {
+    app.get('/', (_req, res) => {
+      res
+        .status(503)
+        .type('text/plain')
+        .send('Web frontend not built. Run "pnpm build" or start the Vite dev server.');
+    });
+  }
+
+  app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (error instanceof QueueError || error instanceof ArchiveError) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
+    if (error instanceof DeezerError) {
+      res.status(error.statusCode).json({ error: error.message });
+      return;
+    }
+    if (error instanceof SyntaxError && 'body' in error) {
+      res.status(400).json({ error: 'Request body is not valid JSON.' });
+      return;
+    }
+    const message = error instanceof Error ? error.message : 'Unexpected server error.';
+    console.error('[api]', error);
+    res.status(500).json({ error: message });
+  });
+
+  return app;
+}

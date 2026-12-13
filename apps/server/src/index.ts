@@ -1,0 +1,69 @@
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DeemixCliAdapter } from './adapters/cliAdapter.js';
+import { createApp } from './app.js';
+import { ConfigStore } from './config/store.js';
+import { DeezerApi } from './deezer/client.js';
+import { Library } from './library/library.js';
+import { QueueManager } from './queue/queueManager.js';
+import { ShareStore } from './shares/store.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const webDistPath = path.resolve(here, '../../web/dist');
+
+const port = Number(process.env.PORT ?? 6595);
+const host = process.env.HOST?.trim() || '0.0.0.0';
+
+const store = await ConfigStore.open();
+const settings = store.get();
+
+try {
+  mkdirSync(settings.downloadDir, { recursive: true });
+} catch (error) {
+  console.warn(`[config] Cannot create download directory ${settings.downloadDir}:`, error);
+}
+
+const adapter = new DeemixCliAdapter(() => store.get());
+const deezer = new DeezerApi();
+const library = new Library(() => store.get().downloadDir);
+const queue = new QueueManager({
+  adapter,
+  getSettings: () => store.get(),
+  onSaved: (files) => {
+    void library.addFiles(files).catch((error: unknown) => {
+      console.error('[library] Cannot index new files:', error);
+    });
+  },
+});
+const shares = await ShareStore.open(path.dirname(store.file));
+const app = createApp({ store, queue, deezer, library, shares, webDistPath });
+
+const indexed = await library.scan().catch((error: unknown) => {
+  console.warn('[library] Cannot read the download folder:', error);
+  return 0;
+});
+console.log(`library: ${indexed} saved track(s)`);
+
+const server = app.listen(port, host, () => {
+  console.log(`deemix-gui-web listening on http://${host}:${port}`);
+  console.log(`config file: ${store.file}`);
+  console.log(`download directory: ${settings.downloadDir}`);
+  void adapter.isAvailable().then((ready) => {
+    console.log(ready ? `deemix CLI ready: ${settings.deemixBin}` : `deemix CLI not found: ${settings.deemixBin}`);
+  });
+});
+
+let closing = false;
+const shutdown = (signal: string): void => {
+  if (closing) return;
+  closing = true;
+  console.log(`[server] ${signal} received, shutting down`);
+  queue.shutdown();
+  server.close(() => process.exit(0));
+  const timer = setTimeout(() => process.exit(0), 5_000);
+  timer.unref();
+};
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

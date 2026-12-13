@@ -1,0 +1,18 @@
+{
+  "name": "deemix-gui-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Web GUI for the deemix command line downloader",
+  "engines": {
+    "node": ">=20.19.2"
+  },
+  "packageManager": "pnpm@9.15.1",
+  "scripts": {
+    "build": "pnpm --filter @deemix-gui-web/web build && pnpm --filter @deemix-gui-web/server build",
+    "typecheck": "pnpm -r typecheck",
+    "start": "pnpm --filter @deemix-gui-web/server start",
+    "dev": "pnpm -r --parallel dev",
+    "dev:server": "pnpm --filter @deemix-gui-web/server dev",
+    "dev:web": "pnpm --filter @deemix-gui-web/web dev"
+  }
+}
