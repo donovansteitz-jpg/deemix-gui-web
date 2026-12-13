@@ -70,7 +70,7 @@ The server keeps only a hash of the password, made with scrypt, never the passwo
 
 The `HOST` variable picks the network address to listen on; the default is all of them.
 
-**Note:** with no password, anyone on your Wi-Fi can play your library, change settings and start downloads.
+With no password, another device on your network can browse your library and play music. It cannot change the account, change settings, log out, or start downloads: those actions work only on the computer that runs the server. Set a password to use them from another device.
 
 ## Share links
 

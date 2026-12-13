@@ -16,7 +16,7 @@ import { DeezerApi, DeezerError } from './deezer/client.js';
 import { deezerLinkTarget } from './deezer/links.js';
 import type { SearchType } from './deezer/types.js';
 import type { Library } from './library/library.js';
-import { QueueError, type QueueManager } from './queue/queueManager.js';
+import { isInsideFolder, QueueError, type QueueManager } from './queue/queueManager.js';
 import { ArchiveError, sendZip } from './queue/zip.js';
 import type { NewQueueItem } from './queue/types.js';
 import { ShareStore, type NewShare, type SharedTrack } from './shares/store.js';
@@ -82,6 +82,22 @@ async function fillMissingTitles(deezer: DeezerApi, items: NewQueueItem[]): Prom
   });
   await Promise.race([Promise.all(work).then(() => undefined), timeout]);
   if (timer !== undefined) clearTimeout(timer);
+}
+
+/**
+ * Routes that can change the Deezer account, run another program, or start downloads.
+ * While the app has no password, another device must not call them.
+ */
+function isStrongApi(req: Request, path: string): boolean {
+  if (req.method === 'POST') {
+    return (
+      path === '/api/auth/login' ||
+      path === '/api/auth/login-from-browser' ||
+      path === '/api/auth/logout' ||
+      path === '/api/queue'
+    );
+  }
+  return req.method === 'PUT' && path === '/api/settings';
 }
 
 /** The API paths that work without the access password. */
@@ -190,6 +206,23 @@ export function createApp(options: AppOptions): express.Express {
       code: 'locked',
       error:
         'This app is locked for other devices. Enter the access password, or open it on the computer that runs the server.',
+    });
+  });
+
+  /**
+   * With no password, another device may browse the library and play music. These strong routes
+   * stay on this computer, so a guest cannot take over the account, run another program, or
+   * start downloads. A password opens them to every device that types it.
+   */
+  app.use('/api', (req, res, next) => {
+    if (store.get().accessPasswordHash !== '') return next();
+    const path = req.originalUrl.split('?')[0] ?? '';
+    if (!isStrongApi(req, path)) return next();
+    if (isLoopback(req)) return next();
+    res.status(403).json({
+      code: 'local-only',
+      error:
+        'This action works only on the computer that runs the server while the app has no access password. Set the password to use it from another device.',
     });
   });
 
@@ -637,10 +670,7 @@ export function createApp(options: AppOptions): express.Express {
   /** Saved files that stay inside the download folder. */
   const savedFiles = (id: string): { files: string[]; root: string } | null => {
     const root = path.resolve(store.get().downloadDir);
-    const files = (queue.filesFor(id) ?? []).filter((file) => {
-      const relative = path.relative(root, file);
-      return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-    });
+    const files = (queue.filesFor(id) ?? []).filter((file) => isInsideFolder(root, file));
     return files.length === 0 ? null : { files, root };
   };
 

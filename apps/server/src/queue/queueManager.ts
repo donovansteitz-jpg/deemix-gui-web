@@ -22,6 +22,17 @@ const NO_SPLIT = /\barl\b|log in|login/i;
 const FINISHED: QueueStatus[] = ['done', 'failed', 'canceled'];
 const STATUSES: QueueStatus[] = ['queued', 'running', 'done', 'failed', 'canceled'];
 
+/** True when the file sits inside the folder. Keeps a saved path from reaching other folders. */
+export function isInsideFolder(root: string, file: string): boolean {
+  const relative = path.relative(path.resolve(root), path.resolve(file));
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
 export class QueueError extends Error {
   constructor(
     message: string,
@@ -117,6 +128,21 @@ export class QueueManager {
         if (typeof raw.finishedAt === 'string') item.finishedAt = raw.finishedAt;
         if (typeof raw.error === 'string') item.error = raw.error;
         if (raw.split === true) item.split = true;
+
+        // Bring the saved files back, but only when they stay inside the download folder.
+        const root = this.getSettings().downloadDir;
+        const savedFiles = Array.isArray(raw.files) ? raw.files : [];
+        const files = savedFiles.filter(
+          (file): file is string =>
+            typeof file === 'string' && file !== '' && isInsideFolder(root, file),
+        );
+        if (files.length > 0) {
+          this.files.set(item.id, files);
+          item.fileCount = files.length;
+          const [first] = files;
+          if (files.length === 1 && first !== undefined) item.fileName = path.basename(first);
+        }
+
         this.items.push(item);
       }
 
@@ -420,10 +446,11 @@ export class QueueManager {
     const file = this.persistPath;
     if (file === undefined) return Promise.resolve();
 
-    // File names and paths stay out of the file: they can point outside the download folder.
+    // Keep the saved paths, so the file buttons work again after a restart.
+    // Restore checks each path against the download folder before it uses one.
     const items = this.items.map((item) => {
-      const { fileName: _name, fileCount: _count, ...rest } = item;
-      return rest;
+      const files = this.files.get(item.id);
+      return files === undefined ? item : { ...item, files };
     });
     const payload = `${JSON.stringify({ paused: this.paused, items }, null, 2)}\n`;
     // A unique name keeps two saves apart, and a removed folder is not an error.

@@ -257,7 +257,9 @@ export function SettingsModal({
               />
               <span className="hint">
                 This computer never asks for it. With no password, every device on your network can
-                open the app. Press Remove password to turn it off again.
+                browse and play. Only this computer can change the account, change settings, or start
+                downloads. Set a password to do those from another device. Press Remove password to
+                turn it off again.
               </span>
             </label>
 

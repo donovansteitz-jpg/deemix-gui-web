@@ -12,6 +12,8 @@ export interface QueueItem {
   error?: string;
   /** Name of the saved file, when the download wrote exactly one. */
   fileName?: string;
+  /** Absolute paths of the saved files. Only the queue file holds them, not the browser. */
+  files?: string[];
   /** Number of saved files. Several files are sent to the browser as one ZIP. */
   fileCount?: number;
   createdAt: string;

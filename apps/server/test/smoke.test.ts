@@ -257,6 +257,66 @@ test('the password is off by default and turns other devices away', async (t) =>
   });
 });
 
+test('the account and download routes stay on this computer while the password is off', async (t) => {
+  const { base } = await setup(t);
+  const remote = remoteBase(base);
+  if (remote === null) {
+    t.skip('This machine has no network address.');
+    return;
+  }
+
+  // Browsing and playing still work from another device.
+  assert.equal((await fetch(`${remote}/api/settings`)).status, 200);
+  assert.equal((await fetch(`${remote}/api/queue`)).status, 200);
+
+  // These routes change the account, run another program, or start downloads.
+  const strong: [string, unknown][] = [
+    ['/api/auth/login', { arl: 'a'.repeat(30) }],
+    ['/api/auth/login-from-browser', {}],
+    ['/api/auth/logout', {}],
+    ['/api/queue', { items: [{ url: 'https://www.deezer.com/track/1', title: 'One' }] }],
+  ];
+  for (const [route, body] of strong) {
+    const refused = await post(remote, route, body);
+    assert.equal(refused.status, 403, route);
+    assert.equal(((await refused.json()) as { code?: string }).code, 'local-only', route);
+  }
+
+  const settings = await fetch(`${remote}/api/settings`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ deemixBin: '/tmp/another-program' }),
+  });
+  assert.equal(settings.status, 403);
+  assert.equal(((await settings.json()) as { code?: string }).code, 'local-only');
+
+  // The same call works on this computer.
+  const local = await fetch(`${base}/api/settings`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ maxConcurrency: 3 }),
+  });
+  assert.equal(local.status, 200);
+
+  // A password lets another device use the strong routes again.
+  const saved = await fetch(`${base}/api/access/password`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ password: 'a-password-for-the-phone' }),
+  });
+  assert.equal(saved.status, 200);
+
+  const login = await post(remote, '/api/access/login', { password: 'a-password-for-the-phone' });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.getSetCookie()[0]?.split(';')[0] ?? '';
+  const allowed = await fetch(`${remote}/api/settings`, {
+    method: 'PUT',
+    headers: { ...JSON_HEADERS, cookie },
+    body: JSON.stringify({ maxConcurrency: 3 }),
+  });
+  assert.equal(allowed.status, 200);
+});
+
 test('deemix that saves no file is not reported as done', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
   try {
@@ -573,6 +633,50 @@ test('a running download goes back to the queue when the server stops', async ()
     const restored = new QueueManager({ adapter, getSettings: () => store.get(), persistPath });
     await restored.restore();
     assert.equal(restored.snapshot().items[0]?.status, 'running');
+    await restored.shutdown();
+  } finally {
+    await queue.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the saved file buttons come back after a restart', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  const store = await ConfigStore.open(dir);
+  const downloadDir = path.join(dir, 'music');
+  await store.update({ downloadDir });
+  const inside = path.join(downloadDir, 'Artist', 'Song.mp3');
+  const outside = path.join(dir, 'not-in-the-folder.mp3');
+  const adapter: CliAdapter = {
+    isAvailable: async () => true,
+    download: async () => ({ ok: true, message: 'Done.', files: [inside, outside] }),
+  };
+  const persistPath = path.join(dir, 'queue.json');
+  const queue = new QueueManager({ adapter, getSettings: () => store.get(), persistPath });
+
+  try {
+    await queue.restore();
+    const [item] = queue.enqueue([{ url: 'https://www.deezer.com/track/1', title: 'One' }]);
+    const deadline = Date.now() + 2000;
+    while (queue.snapshot().counts.done === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(queue.snapshot().counts.done, 1);
+    await queue.flush();
+
+    const saved = JSON.parse(await readFile(persistPath, 'utf8')) as {
+      items: { files?: string[] }[];
+    };
+    assert.deepEqual(saved.items[0]?.files, [inside, outside]);
+
+    const restored = new QueueManager({ adapter, getSettings: () => store.get(), persistPath });
+    await restored.restore();
+    const [again] = restored.snapshot().items;
+    // A saved path outside the download folder is dropped.
+    assert.deepEqual(restored.filesFor(item?.id ?? ''), [inside]);
+    assert.equal(again?.fileName, 'Song.mp3');
+    assert.equal(again?.fileCount, 1);
+    assert.equal('files' in (again ?? {}), false);
     await restored.shutdown();
   } finally {
     await queue.shutdown();
