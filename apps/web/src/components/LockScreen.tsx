@@ -79,8 +79,8 @@ export function LockScreen({ passwordRequired, onUnlocked }: LockScreenProps) {
         <div className="login-help">
           <h2>Why is this page here?</h2>
           <p className="muted small">
-            The server answers other devices only when an access password is set. This keeps your
-            library and your Deezer account away from other people on the network.
+            The access password is set on the computer that runs the server. On other devices it
+            keeps your library and your Deezer account away from other people on the network.
           </p>
         </div>
       </div>

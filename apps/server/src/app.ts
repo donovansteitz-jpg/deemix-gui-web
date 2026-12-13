@@ -6,6 +6,7 @@ import {
   ACCESS_COOKIE,
   ACCESS_COOKIE_OPTIONS,
   accessToken,
+  isLoopback,
   isUnlocked,
   verifyPassword,
 } from './access.js';
@@ -195,9 +196,12 @@ export function createApp(options: AppOptions): express.Express {
   /** Does the browser need a password? Loopback clients never do. */
   app.get('/api/access', (req, res) => {
     const settings = store.get();
+    const passwordRequired = settings.accessPasswordHash !== '';
     res.json({
-      passwordRequired: settings.accessPasswordHash !== '',
+      passwordRequired,
       unlocked: isUnlocked(req, settings),
+      // Lets Settings warn the owner when the app is open on the network.
+      openToNetwork: !passwordRequired && !isLoopback(req),
     });
   });
 

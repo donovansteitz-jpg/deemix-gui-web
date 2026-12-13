@@ -14,6 +14,8 @@ export interface Settings {
 export interface AccessState {
   passwordRequired: boolean;
   unlocked: boolean;
+  /** True when another device has the app open and no password is set. */
+  openToNetwork?: boolean;
 }
 
 export interface User {

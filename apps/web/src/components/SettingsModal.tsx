@@ -15,6 +15,8 @@ export interface SettingsModalProps {
   onClose: () => void;
   onSave: (patch: Partial<Settings>) => Promise<void>;
   accessPasswordSet: boolean;
+  /** True when another device has Settings open and the app has no password. */
+  accessOpenWarning: boolean;
   onChangeAccessPassword: (password: string) => Promise<void>;
   milkdropBackground: boolean;
   onToggleMilkdrop: () => void;
@@ -27,6 +29,7 @@ export function SettingsModal({
   onClose,
   onSave,
   accessPasswordSet,
+  accessOpenWarning,
   onChangeAccessPassword,
   milkdropBackground,
   onToggleMilkdrop,
@@ -236,6 +239,12 @@ export function SettingsModal({
 
           <div className="settings-section">
             <h3>Access from other devices</h3>
+            {accessOpenWarning ? (
+              <p className="settings-warning" role="alert">
+                You opened Settings from another device, and the app has no access password.
+                Anyone on your network can open it. Type a password to lock it.
+              </p>
+            ) : null}
             <label className="field">
               <span className="field-label">Access password</span>
               <input

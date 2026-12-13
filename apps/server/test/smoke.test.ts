@@ -93,7 +93,11 @@ test('access state and settings hide the secrets', async (t) => {
 
   const access = await fetch(`${base}/api/access`);
   assert.equal(access.status, 200);
-  assert.deepEqual(await access.json(), { passwordRequired: false, unlocked: true });
+  assert.deepEqual(await access.json(), {
+    passwordRequired: false,
+    unlocked: true,
+    openToNetwork: false,
+  });
 
   const settings = (await (await fetch(`${base}/api/settings`)).json()) as Record<string, unknown>;
   assert.equal(settings.accessPasswordSet, false);
@@ -194,6 +198,7 @@ test('the password is off by default and turns other devices away', async (t) =>
   assert.deepEqual(await (await fetch(`${remote}/api/access`)).json(), {
     passwordRequired: false,
     unlocked: true,
+    openToNetwork: true,
   });
 
   // Turn the password on from this machine.
@@ -210,6 +215,7 @@ test('the password is off by default and turns other devices away', async (t) =>
   assert.deepEqual(await (await fetch(`${remote}/api/access`)).json(), {
     passwordRequired: true,
     unlocked: false,
+    openToNetwork: false,
   });
 
   // A remote client cannot make itself local with the proxy header.
@@ -244,6 +250,11 @@ test('the password is off by default and turns other devices away', async (t) =>
   });
   assert.equal(removed.status, 200);
   assert.equal((await fetch(`${remote}/api/settings`)).status, 200);
+  assert.deepEqual(await (await fetch(`${remote}/api/access`)).json(), {
+    passwordRequired: false,
+    unlocked: true,
+    openToNetwork: true,
+  });
 });
 
 test('deemix that saves no file is not reported as done', async () => {

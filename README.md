@@ -64,6 +64,8 @@ After that, this computer still opens the app without a password. Every other de
 
 To turn the password off again, open **Settings** and press **Remove password**. The app then opens for every device on the network again.
 
+When you open Settings from another device and no password is set, a short warning reminds you that the app is open on the network.
+
 The server keeps only a hash of the password, made with scrypt, never the password itself. The browser keeps a signed cookie. A new password logs the other devices out.
 
 The `HOST` variable picks the network address to listen on; the default is all of them.

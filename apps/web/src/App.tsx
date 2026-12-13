@@ -227,6 +227,21 @@ export function App() {
     }
   }, []);
 
+  // Settings may be opened long after the first answer, so ask again when it opens.
+  useEffect(() => {
+    if (!settingsOpen || access === null || !access.unlocked) return;
+    let active = true;
+    void api
+      .access()
+      .then((next) => {
+        if (active) setAccess(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [settingsOpen, access === null]);
+
   useEffect(() => {
     if (!loggedIn) return;
     void refreshQueue();
@@ -370,6 +385,14 @@ export function App() {
     const next = await api.setAccessPassword(password);
     setSettings((current) =>
       current === null ? current : { ...current, accessPasswordSet: next.passwordRequired },
+    );
+    // The warning must follow the new state at once, not after a reload.
+    const fresh = await api.access().catch(() => null);
+    setAccess((current) =>
+      fresh ??
+      (current === null
+        ? current
+        : { ...current, passwordRequired: next.passwordRequired, openToNetwork: false }),
     );
   };
 
@@ -558,6 +581,7 @@ export function App() {
           onClose={() => setSettingsOpen(false)}
           onSave={saveSettings}
           accessPasswordSet={settings.accessPasswordSet}
+          accessOpenWarning={access.openToNetwork === true}
           onChangeAccessPassword={changeAccessPassword}
           milkdropBackground={milkdropBackground}
           onToggleMilkdrop={toggleMilkdropBackground}
