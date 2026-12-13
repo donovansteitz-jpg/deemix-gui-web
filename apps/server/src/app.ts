@@ -233,6 +233,13 @@ export function createApp(options: AppOptions): express.Express {
       }
 
       const password = body.password.trim();
+      // Spaces alone would silently turn the password off. Ask for a clear answer instead.
+      if (password === '' && body.password !== '') {
+        res.status(400).json({
+          error: 'Use a password of 8 to 200 characters, or an empty string to remove it.',
+        });
+        return;
+      }
       if (password !== '' && (password.length < 8 || password.length > 200)) {
         res.status(400).json({ error: 'Use a password of 8 to 200 characters.' });
         return;

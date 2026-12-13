@@ -15,7 +15,7 @@ export interface AppSettings {
   maxConcurrency: number;
   /** Deezer ARL token. Never sent to the browser. */
   arl: string;
-  /** scrypt hash of the access password. Empty means this machine only. */
+  /** scrypt hash of the access password. Empty means the password is off. */
   accessPasswordHash: string;
   /** Key for the access cookie. A new password gets a new key. */
   sessionSecret: string;

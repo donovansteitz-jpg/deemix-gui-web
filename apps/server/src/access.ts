@@ -90,15 +90,16 @@ export function isLoopback(req: Request): boolean {
 }
 
 /**
- * A request may use the API when it comes from this machine, or from another device
- * that sent the right access cookie. Without an access password, other devices are locked out.
+ * The access password is off by default. While it is off, every device may use the app.
+ * While it is on, this machine always gets in, and another device needs the cookie.
  */
 export function isUnlocked(
   req: Request,
   settings: Pick<AppSettings, 'accessPasswordHash' | 'sessionSecret'>,
 ): boolean {
+  if (settings.accessPasswordHash === '') return true;
   if (isLoopback(req)) return true;
-  if (settings.accessPasswordHash === '' || settings.sessionSecret === '') return false;
+  if (settings.sessionSecret === '') return false;
   const token = cookieValue(req, ACCESS_COOKIE);
   if (token === null) return false;
   const actual = Buffer.from(token);

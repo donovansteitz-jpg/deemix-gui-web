@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api';
 
 export interface LockScreenProps {
-  /** True when the server has an access password. False means it allows this machine only. */
+  /** True when the server has an access password. False means it reported a lock without one. */
   passwordRequired: boolean;
   onUnlocked: () => void;
 }
@@ -72,8 +72,7 @@ export function LockScreen({ passwordRequired, onUnlocked }: LockScreenProps) {
           </form>
         ) : (
           <p className="inline-error" role="alert">
-            No access password is set. Open the app on the computer that runs the server, then set a
-            password in Settings.
+            This device is not allowed in. Open the app on the computer that runs the server.
           </p>
         )}
 

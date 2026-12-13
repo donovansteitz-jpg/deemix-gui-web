@@ -108,6 +108,14 @@ test('access state and settings hide the secrets', async (t) => {
   });
   assert.equal(short.status, 400);
 
+  // Spaces alone must not turn the password off by accident.
+  const spaces = await fetch(`${base}/api/access/password`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ password: '        ' }),
+  });
+  assert.equal(spaces.status, 400);
+
   const saved = await fetch(`${base}/api/access/password`, {
     method: 'PUT',
     headers: JSON_HEADERS,
@@ -173,7 +181,7 @@ test('a share link can be created, read and revoked', async (t) => {
   assert.equal(refused.status, 401);
 });
 
-test('another device needs the password', async (t) => {
+test('the password is off by default and turns other devices away', async (t) => {
   const { base } = await setup(t);
   const remote = remoteBase(base);
   if (remote === null) {
@@ -181,11 +189,26 @@ test('another device needs the password', async (t) => {
     return;
   }
 
+  // Off by default: another device gets in.
+  assert.equal((await fetch(`${remote}/api/settings`)).status, 200);
+  assert.deepEqual(await (await fetch(`${remote}/api/access`)).json(), {
+    passwordRequired: false,
+    unlocked: true,
+  });
+
+  // Turn the password on from this machine.
+  const saved = await fetch(`${base}/api/access/password`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ password: 'a-secret-for-phones' }),
+  });
+  assert.equal(saved.status, 200);
+
   assert.equal((await fetch(`${remote}/api/settings`)).status, 401);
   assert.equal((await fetch(`${remote}/api/library`)).status, 401);
   assert.equal((await fetch(`${remote}/api/queue`)).status, 401);
   assert.deepEqual(await (await fetch(`${remote}/api/access`)).json(), {
-    passwordRequired: false,
+    passwordRequired: true,
     unlocked: false,
   });
 
@@ -200,13 +223,6 @@ test('another device needs the password', async (t) => {
     401,
   );
 
-  const saved = await fetch(`${base}/api/access/password`, {
-    method: 'PUT',
-    headers: JSON_HEADERS,
-    body: JSON.stringify({ password: 'a-secret-for-phones' }),
-  });
-  assert.equal(saved.status, 200);
-
   assert.equal((await post(remote, '/api/access/login', { password: 'wrong-one' })).status, 401);
 
   const login = await post(remote, '/api/access/login', { password: 'a-secret-for-phones' });
@@ -219,6 +235,15 @@ test('another device needs the password', async (t) => {
     (await fetch(`${remote}/api/settings`, { headers: { cookie: 'dmx_access=wrong' } })).status,
     401,
   );
+
+  // Removing the password opens the app again.
+  const removed = await fetch(`${base}/api/access/password`, {
+    method: 'PUT',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ password: '' }),
+  });
+  assert.equal(removed.status, 200);
+  assert.equal((await fetch(`${remote}/api/settings`)).status, 200);
 });
 
 test('deemix that saves no file is not reported as done', async () => {

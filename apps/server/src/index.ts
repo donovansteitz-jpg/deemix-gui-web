@@ -75,7 +75,7 @@ const server = app.listen(port, host, () => {
   console.log(`download directory: ${settings.downloadDir}`);
   console.log(
     settings.accessPasswordHash === ''
-      ? 'access: this machine only. Set an access password to use other devices.'
+      ? 'access: open to other devices on the network. Set an access password in Settings to lock it.'
       : 'access: password required from other devices.',
   );
   void adapter.isAvailable().then((ready) => {

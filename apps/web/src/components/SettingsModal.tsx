@@ -247,8 +247,8 @@ export function SettingsModal({
                 onChange={(event) => setAccessPassword(event.target.value)}
               />
               <span className="hint">
-                This computer never asks for it. Other devices must type it. Without a password, other
-                devices cannot open the app.
+                This computer never asks for it. With no password, every device on your network can
+                open the app. Press Remove password to turn it off again.
               </span>
             </label>
 

@@ -31,11 +31,13 @@ If Node.js blocks pnpm, enable it first with `corepack enable`.
 
 ## Start it
 
-For development (web page on port 3000, API on port 6595):
+For development, start both parts:
 
 ```sh
 pnpm dev
 ```
+
+Then open http://localhost:3000. The API listens on port 6595.
 
 For a normal run:
 
@@ -46,11 +48,27 @@ pnpm start
 
 Then open http://localhost:6595. Set `PORT` to change the port.
 
-## Use it from another device
+## Access password (off by default)
 
-This computer opens the app without a password. Other devices stay locked until you set an access password in Settings. After that, open `http://<address of this computer>:6595` on the phone or tablet and type the password once. One device stays unlocked for 30 days.
+The app has **no access password by default**. Any device on your network can open it.
 
-With no access password, the server refuses every device except this computer. The `HOST` variable picks the network address to listen on; the default is all of them.
+If you set a password in an earlier version, it stays on until you press **Remove password**.
+
+To keep other people out:
+
+1. Open **Settings** on the computer that runs the server.
+2. Type a password of 8 to 200 characters.
+3. Press **Set password**.
+
+After that, this computer still opens the app without a password. Every other device asks for the password once, then stays unlocked for 30 days. Open `http://<address of this computer>:6595` on the phone or tablet.
+
+To turn the password off again, open **Settings** and press **Remove password**. The app then opens for every device on the network again.
+
+The server keeps only a hash of the password, made with scrypt, never the password itself. The browser keeps a signed cookie. A new password logs the other devices out.
+
+The `HOST` variable picks the network address to listen on; the default is all of them.
+
+**Note:** with no password, anyone on your Wi-Fi can play your library, change settings and start downloads.
 
 ## Share links
 
