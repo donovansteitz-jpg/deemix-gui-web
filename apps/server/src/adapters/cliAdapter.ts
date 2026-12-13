@@ -250,7 +250,21 @@ export class DeemixCliAdapter implements CliAdapter {
         if (code === 0) {
           const message = successLine || lastLine || 'Download finished.';
           void findSavedFiles(settings.downloadDir, savedNames).then((files) => {
-            finish(files.length === 0 ? { ok: true, message } : { ok: true, message, files });
+            if (files.length > 0) {
+              finish({ ok: true, message, files });
+              return;
+            }
+            // deemix prints "Finished downloading" even when it saved nothing, for example
+            // for a track the account cannot stream. Say so instead of a false success.
+            if (savedNames.length === 0 && /Finished downloading/i.test(message)) {
+              finish({
+                ok: false,
+                message:
+                  'deemix finished but saved no file. This track may not be available for your account.',
+              });
+              return;
+            }
+            finish({ ok: true, message });
           });
           return;
         }

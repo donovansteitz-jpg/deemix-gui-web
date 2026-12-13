@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { CliAdapter } from '../adapters/types.js';
 import type { AppSettings } from '../config/store.js';
+import { deezerLinkTarget } from '../deezer/links.js';
 import type {
   NewQueueItem,
   QueueCounts,
@@ -14,6 +15,10 @@ import type {
 const HISTORY_LIMIT = 100;
 const MAX_ITEMS = 500;
 const SAVE_DELAY_MS = 400;
+/** Most tracks one failed playlist may add, so a giant list cannot fill the queue. */
+const SPLIT_LIMIT = 100;
+/** These failures would fail every track too, so splitting only adds noise. */
+const NO_SPLIT = /\barl\b|log in|login/i;
 const FINISHED: QueueStatus[] = ['done', 'failed', 'canceled'];
 const STATUSES: QueueStatus[] = ['queued', 'running', 'done', 'failed', 'canceled'];
 
@@ -34,6 +39,11 @@ export interface QueueManagerOptions {
   onSaved?: (files: string[]) => void;
   /** File that keeps the queue across restarts. Omit to keep it in memory only. */
   persistPath?: string;
+  /**
+   * Track list of a playlist link. Used when deemix cannot download the playlist itself,
+   * so the tracks can still be queued one by one.
+   */
+  expandPlaylist?: (url: string) => Promise<NewQueueItem[]>;
 }
 
 export class QueueManager {
@@ -47,6 +57,7 @@ export class QueueManager {
   private readonly getSettings: () => AppSettings;
   private readonly onSaved: ((files: string[]) => void) | undefined;
   private readonly persistPath: string | undefined;
+  private readonly expandPlaylist: ((url: string) => Promise<NewQueueItem[]>) | undefined;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
   private shuttingDown = false;
@@ -56,6 +67,7 @@ export class QueueManager {
     this.getSettings = options.getSettings;
     this.onSaved = options.onSaved;
     this.persistPath = options.persistPath;
+    this.expandPlaylist = options.expandPlaylist;
   }
 
   /**
@@ -104,6 +116,7 @@ export class QueueManager {
         }
         if (typeof raw.finishedAt === 'string') item.finishedAt = raw.finishedAt;
         if (typeof raw.error === 'string') item.error = raw.error;
+        if (raw.split === true) item.split = true;
         this.items.push(item);
       }
 
@@ -334,7 +347,10 @@ export class QueueManager {
           }
         }
         item.message = result.message.slice(0, 300);
-        if (!result.ok) item.error = result.message.slice(0, 300);
+        if (!result.ok) {
+          item.error = result.message.slice(0, 300);
+          void this.splitPlaylist(item, result.message);
+        }
       })
       .catch((error: unknown) => {
         if (this.shuttingDown || item.status === 'canceled') return;
@@ -350,6 +366,45 @@ export class QueueManager {
         this.pump();
         this.scheduleSave();
       });
+  }
+
+  /**
+   * deemix fails some playlists with "IndexError: list index out of range".
+   * When that happens, add the tracks of the playlist as their own queue items.
+   */
+  private async splitPlaylist(item: QueueItem, reason: string): Promise<void> {
+    const expand = this.expandPlaylist;
+    if (expand === undefined || this.shuttingDown || item.status !== 'failed') return;
+    if (item.split === true || deezerLinkTarget(item.url)?.kind !== 'playlist') return;
+    if (NO_SPLIT.test(reason)) return;
+
+    let tracks: NewQueueItem[];
+    try {
+      tracks = await expand(item.url);
+    } catch {
+      // Try again on the next attempt, for example after the network comes back.
+      return;
+    }
+
+    // The user may have removed or retried the item while the tracks were loading.
+    if (this.shuttingDown) return;
+    if (this.itemFor(item.id) !== item || item.status !== 'failed' || item.split) return;
+    if (tracks.length === 0) return;
+
+    const room = Math.max(0, MAX_ITEMS - this.items.length);
+    const take = tracks.slice(0, Math.min(room, SPLIT_LIMIT));
+    if (take.length === 0) return;
+
+    this.enqueue(take.map((track) => ({ ...track })));
+    item.split = true;
+    const note =
+      take.length < tracks.length
+        ? `Added its first ${take.length} of ${tracks.length} tracks to the queue.`
+        : `Added its ${take.length} tracks to the queue one by one.`;
+    // Keep the reason, so the user can tell why the playlist failed.
+    item.message = `${reason} — ${note}`.slice(0, 300);
+    item.error = reason.slice(0, 300);
+    this.scheduleSave();
   }
 
   private scheduleSave(): void {
@@ -390,7 +445,8 @@ export class QueueManager {
   }
 
   private trimHistory(): void {
-    const finished = this.items.filter((item) => FINISHED.includes(item.status));
+    // A split playlist keeps its place: it holds the note that explains the split.
+    const finished = this.items.filter((item) => FINISHED.includes(item.status) && !item.split);
     const excess = finished.length - HISTORY_LIMIT;
     for (let i = 0; i < excess; i += 1) {
       const oldest = finished[i];

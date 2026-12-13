@@ -12,6 +12,7 @@ import {
 import { BrowserArlError, findBrowserArl } from './config/browserArl.js';
 import { parseSettingsPatch, type ConfigStore } from './config/store.js';
 import { DeezerApi, DeezerError } from './deezer/client.js';
+import { deezerLinkTarget } from './deezer/links.js';
 import type { SearchType } from './deezer/types.js';
 import type { Library } from './library/library.js';
 import { QueueError, type QueueManager } from './queue/queueManager.js';
@@ -41,30 +42,6 @@ const SEARCH_TYPES: SearchType[] = ['all', 'track', 'album', 'artist', 'playlist
 const COVER_HOSTS = ['dzcdn.net', 'deezer.com'];
 /** Playlists are shared as links, so the limit only guards the JSON body. */
 const SHARE_TRACK_LIMIT = 500;
-const DEEZER_KINDS = ['track', 'album', 'playlist', 'artist'] as const;
-type DeezerKind = (typeof DEEZER_KINDS)[number];
-
-/** Find the kind and id inside a Deezer link, for example .../track/3135556. */
-function deezerTarget(value: string): { kind: DeezerKind; id: number } | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return null;
-  }
-  if (parsed.hostname !== 'deezer.com' && !parsed.hostname.endsWith('.deezer.com')) return null;
-
-  const parts = parsed.pathname.split('/').filter((part) => part !== '');
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    const kind = parts[i];
-    const rawId = parts[i + 1];
-    if (!kind || !rawId) continue;
-    if (!(DEEZER_KINDS as readonly string[]).includes(kind)) continue;
-    if (!/^\d{1,20}$/.test(rawId)) continue;
-    return { kind: kind as DeezerKind, id: Number(rawId) };
-  }
-  return null;
-}
 
 /** Names for links that arrived without a title, so the queue shows a song, not a URL. */
 async function fillMissingTitles(deezer: DeezerApi, items: NewQueueItem[]): Promise<void> {
@@ -72,7 +49,7 @@ async function fillMissingTitles(deezer: DeezerApi, items: NewQueueItem[]): Prom
   if (missing.length === 0) return;
 
   const work = missing.map(async (item) => {
-    const target = deezerTarget(item.url);
+    const target = deezerLinkTarget(item.url);
     if (target === null) return;
     try {
       if (target.kind === 'track') {

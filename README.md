@@ -56,6 +56,10 @@ With no access password, the server refuses every device except this computer. T
 
 The **Share link** button on a playlist makes a link that holds Deezer tracks only. Pick 7, 30 or 90 days, or no expiry. You can revoke a link in Settings, or on the share page while you are logged in. An expired or revoked link stops working for everyone.
 
+## If a playlist fails
+
+Some playlists stop inside deemix with an error. When that happens, the app puts the tracks of the playlist in the queue one by one, so you still get the music. A playlist is split only once, and a login problem is not split.
+
 ## Checks
 
 ```sh

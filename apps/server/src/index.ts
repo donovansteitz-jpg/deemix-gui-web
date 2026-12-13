@@ -5,8 +5,10 @@ import { DeemixCliAdapter } from './adapters/cliAdapter.js';
 import { createApp } from './app.js';
 import { ConfigStore } from './config/store.js';
 import { DeezerApi } from './deezer/client.js';
+import { deezerLinkTarget } from './deezer/links.js';
 import { Library } from './library/library.js';
 import { QueueManager } from './queue/queueManager.js';
+import type { NewQueueItem } from './queue/types.js';
 import { ShareStore } from './shares/store.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +34,25 @@ const queue = new QueueManager({
   adapter,
   getSettings: () => store.get(),
   persistPath: path.join(path.dirname(store.file), 'queue.json'),
+  expandPlaylist: async (url) => {
+    const target = deezerLinkTarget(url);
+    if (target === null || target.kind !== 'playlist') return [];
+
+    const playlist = await deezer.playlist(target.id);
+    const seen = new Set<string>();
+    const items: NewQueueItem[] = [];
+    for (const track of playlist.tracks) {
+      if (seen.has(track.url)) continue;
+      seen.add(track.url);
+      const item: NewQueueItem = {
+        url: track.url,
+        title: track.artist === '' ? track.title : `${track.title} — ${track.artist}`,
+      };
+      if (track.cover) item.cover = track.cover;
+      items.push(item);
+    }
+    return items;
+  },
   onSaved: (files) => {
     void library.addFiles(files).catch((error: unknown) => {
       console.error('[library] Cannot index new files:', error);

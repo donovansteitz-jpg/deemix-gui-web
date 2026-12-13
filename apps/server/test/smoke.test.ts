@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { DeemixCliAdapter } from '../src/adapters/cliAdapter.js';
 import type { CliAdapter, DownloadResult } from '../src/adapters/types.js';
 import { createApp } from '../src/app.js';
 import { ConfigStore } from '../src/config/store.js';
@@ -217,6 +219,292 @@ test('another device needs the password', async (t) => {
     (await fetch(`${remote}/api/settings`, { headers: { cookie: 'dmx_access=wrong' } })).status,
     401,
   );
+});
+
+test('deemix that saves no file is not reported as done', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  try {
+    const store = await ConfigStore.open(dir);
+    await store.setArl('not-a-real-arl-value');
+
+    const downloadDir = path.join(dir, 'music');
+    const deemixConfigDir = path.join(dir, 'deemix-config');
+    const fixture = fileURLToPath(new URL('./fixtures/fake-deemix.cjs', import.meta.url));
+    const bin = path.join(dir, 'fake-deemix');
+    await writeFile(bin, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, {
+      mode: 0o755,
+    });
+
+    const adapter = new DeemixCliAdapter(() => ({
+      ...store.get(),
+      downloadDir,
+      deemixBin: bin,
+      deemixConfigDir,
+    }));
+    const handlers = { onProgress: () => undefined };
+
+    const empty = await adapter.download(
+      { url: 'https://www.deezer.com/track/empty', bitrate: '320' },
+      handlers,
+      new AbortController().signal,
+    );
+    assert.equal(empty.ok, false);
+    assert.match(empty.message, /saved no file/);
+
+    const saved = await adapter.download(
+      { url: 'https://www.deezer.com/track/2', bitrate: '320' },
+      handlers,
+      new AbortController().signal,
+    );
+    assert.equal(saved.ok, true);
+    assert.equal(saved.files?.length, 1);
+    assert.ok(saved.files?.[0]?.endsWith('Fake Song.mp3'));
+
+    // A track deemix says it already has stays a success, as it was before.
+    const already = await adapter.download(
+      { url: 'https://www.deezer.com/track/already', bitrate: '320' },
+      handlers,
+      new AbortController().signal,
+    );
+    assert.equal(already.ok, true);
+    assert.match(already.message, /already downloaded/i);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed playlist is queued again track by track', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  const store = await ConfigStore.open(dir);
+  const persistPath = path.join(dir, 'queue.json');
+  const calls: string[] = [];
+  const adapter: CliAdapter = {
+    isAvailable: async () => true,
+    download: async (request) => {
+      calls.push(request.url);
+      if (request.url.includes('/playlist/')) {
+        return { ok: false, message: 'Exited with code 1. IndexError: list index out of range' };
+      }
+      return { ok: true, message: 'Done.' };
+    },
+  };
+  const queue = new QueueManager({
+    adapter,
+    getSettings: () => store.get(),
+    persistPath,
+    expandPlaylist: async () => [
+      { url: 'https://www.deezer.com/track/1', title: 'One' },
+      { url: 'https://www.deezer.com/track/2', title: 'Two' },
+    ],
+  });
+
+  try {
+    await queue.restore();
+    queue.enqueue([
+      { url: 'https://www.deezer.com/playlist/908622995', title: 'A real playlist' },
+    ]);
+
+    const deadline = Date.now() + 3000;
+    while (queue.snapshot().counts.done < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    const snapshot = queue.snapshot();
+    assert.equal(calls[0], 'https://www.deezer.com/playlist/908622995');
+    assert.deepEqual(calls.slice(1).sort(), [
+      'https://www.deezer.com/track/1',
+      'https://www.deezer.com/track/2',
+    ]);
+    assert.equal(snapshot.counts.done, 2);
+
+    const parent = snapshot.items.find((item) => item.url.includes('/playlist/'));
+    assert.equal(parent?.status, 'failed');
+    assert.equal(parent?.split, true);
+    // The reason stays visible next to the note about the split.
+    assert.match(parent?.message ?? '', /IndexError/);
+    assert.match(parent?.message ?? '', /Added its 2 tracks to the queue one by one/);
+  } finally {
+    await queue.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed playlist with a login problem is not split', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  const store = await ConfigStore.open(dir);
+  let expanded = false;
+  const adapter: CliAdapter = {
+    isAvailable: async () => true,
+    download: async () => ({ ok: false, message: 'Deezer refused the ARL token. Log out, then log in again.' }),
+  };
+  const queue = new QueueManager({
+    adapter,
+    getSettings: () => store.get(),
+    persistPath: path.join(dir, 'queue.json'),
+    expandPlaylist: async () => {
+      expanded = true;
+      return [];
+    },
+  });
+
+  try {
+    await queue.restore();
+    queue.enqueue([{ url: 'https://www.deezer.com/playlist/908622995', title: 'A real playlist' }]);
+    const deadline = Date.now() + 2000;
+    while (queue.snapshot().counts.failed === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    assert.equal(queue.snapshot().items.length, 1);
+    assert.equal(expanded, false);
+  } finally {
+    await queue.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a split playlist is not split twice after a restart', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  const store = await ConfigStore.open(dir);
+  const persistPath = path.join(dir, 'queue.json');
+  const adapter: CliAdapter = {
+    isAvailable: async () => true,
+    download: async (request) =>
+      request.url.includes('/playlist/')
+        ? { ok: false, message: 'IndexError: list index out of range' }
+        : { ok: true, message: 'Done.' },
+  };
+  let expansions = 0;
+  const expandPlaylist = async () => {
+    expansions += 1;
+    return [
+      { url: 'https://www.deezer.com/track/1', title: 'One' },
+      { url: 'https://www.deezer.com/track/2', title: 'Two' },
+    ];
+  };
+  const options = { adapter, getSettings: () => store.get(), persistPath, expandPlaylist };
+
+  const first = new QueueManager(options);
+  await first.restore();
+  first.enqueue([{ url: 'https://www.deezer.com/playlist/908622995', title: 'A playlist' }]);
+  try {
+    const deadline = Date.now() + 3000;
+    while (first.snapshot().counts.done < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await first.flush();
+  } finally {
+    await first.shutdown();
+  }
+
+  const second = new QueueManager(options);
+  await second.restore();
+  try {
+    const parent = second.snapshot().items.find((item) => item.url.includes('/playlist/'));
+    assert.equal(parent?.split, true);
+
+    // A retry after the restart fails again, but must not add the tracks a second time.
+    second.retry(parent?.id ?? '');
+    const deadline = Date.now() + 2000;
+    while (second.snapshot().counts.failed < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    const items = second.snapshot().items;
+    assert.equal(items.filter((item) => item.url.includes('/playlist/')).length, 1);
+    assert.equal(items.filter((item) => item.url.includes('/track/')).length, 2);
+    assert.equal(expansions, 1);
+  } finally {
+    await second.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a playlist split retries when the track list failed to load', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  const store = await ConfigStore.open(dir);
+  let attempts = 0;
+  const adapter: CliAdapter = {
+    isAvailable: async () => true,
+    download: async (request) =>
+      request.url.includes('/playlist/')
+        ? { ok: false, message: 'IndexError: list index out of range' }
+        : { ok: true, message: 'Done.' },
+  };
+  const queue = new QueueManager({
+    adapter,
+    getSettings: () => store.get(),
+    persistPath: path.join(dir, 'queue.json'),
+    expandPlaylist: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('Deezer is offline.');
+      return [{ url: 'https://www.deezer.com/track/1', title: 'One' }];
+    },
+  });
+
+  try {
+    await queue.restore();
+    queue.enqueue([{ url: 'https://www.deezer.com/playlist/908622995', title: 'A playlist' }]);
+    let deadline = Date.now() + 2000;
+    while (queue.snapshot().counts.failed === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(queue.snapshot().items.length, 1);
+
+    const parent = queue.snapshot().items[0];
+    queue.retry(parent?.id ?? '');
+    deadline = Date.now() + 3000;
+    while (queue.snapshot().counts.done === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    assert.equal(queue.snapshot().counts.done, 1);
+    assert.equal(queue.snapshot().items.length, 2);
+    assert.equal(attempts, 2);
+  } finally {
+    await queue.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a long playlist is capped and the note says so', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'deemix-gui-web-test-'));
+  const store = await ConfigStore.open(dir);
+  const adapter: CliAdapter = {
+    isAvailable: async () => true,
+    download: async (request) =>
+      request.url.includes('/playlist/')
+        ? { ok: false, message: 'IndexError: list index out of range' }
+        : { ok: true, message: 'Done.' },
+  };
+  const tracks = Array.from({ length: 150 }, (_value, index) => ({
+    url: `https://www.deezer.com/track/${index + 1}`,
+    title: `Track ${index + 1}`,
+  }));
+  const queue = new QueueManager({
+    adapter,
+    getSettings: () => store.get(),
+    persistPath: path.join(dir, 'queue.json'),
+    expandPlaylist: async () => tracks,
+  });
+
+  try {
+    await queue.restore();
+    queue.enqueue([{ url: 'https://www.deezer.com/playlist/908622995', title: 'A playlist' }]);
+    const deadline = Date.now() + 5000;
+    while (queue.snapshot().counts.done < 100 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    const items = queue.snapshot().items;
+    assert.equal(items.filter((item) => item.url.includes('/track/')).length, 100);
+    const parent = items.find((item) => item.url.includes('/playlist/'));
+    assert.match(parent?.message ?? '', /first 100 of 150/);
+  } finally {
+    await queue.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('a running download goes back to the queue when the server stops', async () => {

@@ -17,6 +17,8 @@ export interface QueueItem {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  /** True when a failed playlist was already turned into single tracks. */
+  split?: boolean;
 }
 
 export interface NewQueueItem {
