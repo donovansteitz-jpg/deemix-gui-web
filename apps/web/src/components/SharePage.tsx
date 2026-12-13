@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, type NewQueueItem, type SharedTrack } from '../api';
+import { api, errorText, type NewQueueItem, type SharedTrack } from '../api';
 import { Cover, DownloadIcon, ErrorState, Loader, useAsync } from '../ui';
 import { DetailHeader } from './DetailHeader';
 
@@ -23,17 +23,46 @@ export function SharePage({ id, onDownload, canDownload = true }: SharePageProps
   const share = useAsync(() => api.share(id), [id]);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [revoked, setRevoked] = useState(false);
+  const [revokeBusy, setRevokeBusy] = useState(false);
 
   if (share.loading) return <Loader label="Opening the shared playlist…" />;
   if (share.error) return <ErrorState message={share.error} onRetry={share.reload} />;
   if (!share.data) return null;
+
+  if (revoked) {
+    return (
+      <div className="page">
+        <p className="share-note" role="status">
+          This link is revoked. It no longer works for anyone.
+        </p>
+      </div>
+    );
+  }
 
   const data = share.data.share;
   const meta = [
     `${data.trackCount} tracks`,
     data.creator ? `Shared by ${data.creator}` : 'Shared playlist',
     new Date(data.createdAt).toLocaleDateString(),
+    data.expiresAt === null
+      ? 'No expiry'
+      : `Expires ${new Date(data.expiresAt).toLocaleDateString()}`,
   ];
+
+  const revoke = async (): Promise<void> => {
+    if (!window.confirm('Revoke this link? It stops working for everyone.')) return;
+    setRevokeBusy(true);
+    setCopyError(null);
+    try {
+      await api.deleteShare(id);
+      setRevoked(true);
+    } catch (error) {
+      setCopyError(errorText(error));
+    } finally {
+      setRevokeBusy(false);
+    }
+  };
 
   const copyLinks = async (): Promise<void> => {
     setCopyError(null);
@@ -68,6 +97,16 @@ export function SharePage({ id, onDownload, canDownload = true }: SharePageProps
             <button className="button ghost" type="button" onClick={() => void copyLinks()}>
               {copied ? 'Links copied' : 'Copy links'}
             </button>
+            {canDownload ? (
+              <button
+                className="button ghost"
+                type="button"
+                disabled={revokeBusy}
+                onClick={() => void revoke()}
+              >
+                {revokeBusy ? 'Revoking…' : 'Revoke link'}
+              </button>
+            ) : null}
           </>
         }
       />

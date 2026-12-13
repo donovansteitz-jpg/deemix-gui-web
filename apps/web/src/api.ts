@@ -7,6 +7,13 @@ export interface Settings {
   deemixConfigDir: string;
   bitrate: Bitrate;
   maxConcurrency: number;
+  /** True when other devices must type an access password. */
+  accessPasswordSet: boolean;
+}
+
+export interface AccessState {
+  passwordRequired: boolean;
+  unlocked: boolean;
 }
 
 export interface User {
@@ -102,6 +109,19 @@ export interface SharedPlaylist {
   trackCount: number;
   tracks: SharedTrack[];
   createdAt: string;
+  /** ISO time when the link stops working, or null when it never expires. */
+  expiresAt: string | null;
+}
+
+/** A share in the owner's list, without the track list. */
+export interface ShareSummary {
+  id: string;
+  title: string;
+  creator: string | null;
+  cover: string | null;
+  trackCount: number;
+  createdAt: string;
+  expiresAt: string | null;
 }
 
 export interface SearchResults {
@@ -172,7 +192,11 @@ export interface QueueSnapshot {
 interface ApiErrorBody {
   error?: string;
   details?: string[];
+  code?: string;
 }
+
+/** The server stopped trusting this browser; the app must ask for the password again. */
+const LOCKED_EVENT = 'deemix-gui:locked';
 
 export class ApiError extends Error {
   readonly details: string[];
@@ -209,6 +233,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const errorBody = (body ?? {}) as ApiErrorBody;
+    if (errorBody.code === 'locked') window.dispatchEvent(new Event(LOCKED_EVENT));
     const message = errorBody.error ?? `Request failed with status ${response.status}.`;
     throw new ApiError(message, errorBody.details ?? []);
   }
@@ -223,6 +248,15 @@ function query(params: Record<string, string | number>): string {
 }
 
 export const api = {
+  access: () => request<AccessState>('/api/access'),
+  unlock: (password: string) =>
+    request<AccessState>('/api/access/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  setAccessPassword: (password: string) =>
+    request<AccessState>('/api/access/password', {
+      method: 'PUT',
+      body: JSON.stringify({ password }),
+    }),
+
   session: () => request<Session>('/api/auth/session'),
   login: (arl: string) =>
     request<Session>('/api/auth/login', { method: 'POST', body: JSON.stringify({ arl }) }),
@@ -249,6 +283,8 @@ export const api = {
     title: string;
     creator?: string;
     cover?: string;
+    /** 0 keeps the link forever. */
+    expiresInDays?: number;
     tracks: SharedTrack[];
   }) =>
     request<{ share: SharedPlaylist }>('/api/shares', {
@@ -257,6 +293,9 @@ export const api = {
     }),
   share: (id: string) =>
     request<{ share: SharedPlaylist }>(`/api/shares/${encodeURIComponent(id)}`),
+  shares: () => request<{ shares: ShareSummary[] }>('/api/shares'),
+  deleteShare: (id: string) =>
+    request<void>(`/api/shares/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   getQueue: () => request<QueueSnapshot>('/api/queue'),
   enqueue: (items: NewQueueItem[]) =>

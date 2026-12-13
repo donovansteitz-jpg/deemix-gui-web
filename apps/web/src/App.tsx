@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   api,
   errorText,
+  type AccessState,
   type LibraryTrack,
   type NewQueueItem,
   type OpenTarget,
@@ -14,6 +15,7 @@ import { AlbumPage } from './components/AlbumPage';
 import { ArtistPage } from './components/ArtistPage';
 import { ChartsPage } from './components/ChartsPage';
 import { LibraryPage } from './components/LibraryPage';
+import { LockScreen } from './components/LockScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { MilkdropBackground } from './components/MilkdropBackground';
 import { PlayerBar } from './components/PlayerBar';
@@ -112,7 +114,25 @@ function parseHash(hash: string): View {
   return { name: 'charts' };
 }
 
+/** A share link without a session: the visitor can read the list and copy links. */
+function PublicSharePage({ id }: { id: string }) {
+  return (
+    <div className="public-share">
+      <header className="public-share-bar">
+        <span className="brand-mark" aria-hidden="true">
+          ♫
+        </span>
+        <h1>Deemix</h1>
+      </header>
+      <main className="public-share-main">
+        <SharePage id={id} onDownload={() => undefined} canDownload={false} />
+      </main>
+    </div>
+  );
+}
+
 export function App() {
+  const [access, setAccess] = useState<AccessState | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [view, setView] = useState<View>(() => parseHash(window.location.hash));
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -141,6 +161,23 @@ export function App() {
   useEffect(() => {
     let active = true;
     api
+      .access()
+      .then((next) => {
+        if (active) setAccess(next);
+      })
+      .catch(() => {
+        // An old server has no access route. The app still works on this machine.
+        if (active) setAccess({ passwordRequired: false, unlocked: true });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (access === null || !access.unlocked) return;
+    let active = true;
+    api
       .session()
       .then((next) => {
         if (active) setSession(next);
@@ -153,12 +190,21 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [access]);
 
   useEffect(() => {
     const onHashChange = (): void => setView(parseHash(window.location.hash));
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  // The password changed elsewhere: drop back to the lock screen instead of failing every call.
+  useEffect(() => {
+    const onLocked = (): void => {
+      setAccess((current) => (current === null ? current : { ...current, unlocked: false }));
+    };
+    window.addEventListener('deemix-gui:locked', onLocked);
+    return () => window.removeEventListener('deemix-gui:locked', onLocked);
   }, []);
 
   useEffect(() => {
@@ -320,6 +366,13 @@ export function App() {
     setVisualizerOpen(false);
   };
 
+  const changeAccessPassword = async (password: string): Promise<void> => {
+    const next = await api.setAccessPassword(password);
+    setSettings((current) =>
+      current === null ? current : { ...current, accessPasswordSet: next.passwordRequired },
+    );
+  };
+
   const saveSettings = async (patch: Partial<Settings>): Promise<void> => {
     setSavingSettings(true);
     try {
@@ -331,6 +384,25 @@ export function App() {
     }
   };
 
+  if (access === null) {
+    return (
+      <div className="boot">
+        <Loader label="Starting Deemix GUI…" />
+      </div>
+    );
+  }
+
+  if (!access.unlocked) {
+    // A share link is readable even when the server is locked for other devices.
+    if (view.name === 'share') return <PublicSharePage id={view.id} />;
+    return (
+      <LockScreen
+        passwordRequired={access.passwordRequired}
+        onUnlocked={() => setAccess({ passwordRequired: true, unlocked: true })}
+      />
+    );
+  }
+
   if (session === null) {
     return (
       <div className="boot">
@@ -341,21 +413,7 @@ export function App() {
 
   if (!session.loggedIn || !session.user) {
     // A share link is readable without a session; only copying is offered.
-    if (view.name === 'share') {
-      return (
-        <div className="public-share">
-          <header className="public-share-bar">
-            <span className="brand-mark" aria-hidden="true">
-              ♫
-            </span>
-            <h1>Deemix</h1>
-          </header>
-          <main className="public-share-main">
-            <SharePage id={view.id} onDownload={() => undefined} canDownload={false} />
-          </main>
-        </div>
-      );
-    }
+    if (view.name === 'share') return <PublicSharePage id={view.id} />;
     return <LoginScreen reason={session.reason} onLoggedIn={handleLoggedIn} />;
   }
 
@@ -499,6 +557,8 @@ export function App() {
           saving={savingSettings}
           onClose={() => setSettingsOpen(false)}
           onSave={saveSettings}
+          accessPasswordSet={settings.accessPasswordSet}
+          onChangeAccessPassword={changeAccessPassword}
           milkdropBackground={milkdropBackground}
           onToggleMilkdrop={toggleMilkdropBackground}
         />

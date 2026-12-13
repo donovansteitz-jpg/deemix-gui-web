@@ -291,6 +291,10 @@ export class DeezerApi {
     });
   }
 
+  async track(id: number): Promise<TrackSummary> {
+    return cached(`track:${id}`, async () => mapTrack(await deezerFetch(`${API_BASE}/track/${id}`)));
+  }
+
   async album(id: number): Promise<AlbumDetail> {
     return cached(`album:${id}`, async () => {
       const raw = await deezerFetch(`${API_BASE}/album/${id}`);

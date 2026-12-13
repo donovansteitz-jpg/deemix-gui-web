@@ -1,6 +1,8 @@
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { hashPassword } from '../access.js';
 
 const BITRATES = ['128', '320', 'flac'] as const;
 export type Bitrate = (typeof BITRATES)[number];
@@ -13,9 +15,19 @@ export interface AppSettings {
   maxConcurrency: number;
   /** Deezer ARL token. Never sent to the browser. */
   arl: string;
+  /** scrypt hash of the access password. Empty means this machine only. */
+  accessPasswordHash: string;
+  /** Key for the access cookie. A new password gets a new key. */
+  sessionSecret: string;
 }
 
-export type PublicSettings = Omit<AppSettings, 'arl'>;
+export type PublicSettings = Omit<
+  AppSettings,
+  'arl' | 'accessPasswordHash' | 'sessionSecret'
+> & {
+  /** True when other devices must type a password. */
+  accessPasswordSet: boolean;
+};
 
 function defaultDeezerConfigDir(): string {
   const fromEnv = process.env.DEEMIX_DATA_DIR?.trim();
@@ -32,6 +44,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   bitrate: '320',
   maxConcurrency: 2,
   arl: '',
+  accessPasswordHash: '',
+  sessionSecret: '',
 };
 
 export interface SettingsPatchResult {
@@ -135,8 +149,8 @@ export class ConfigStore {
 
   /** Settings that are safe to send to the browser. */
   getPublic(): PublicSettings {
-    const { arl: _arl, ...rest } = this.settings;
-    return { ...rest };
+    const { arl: _arl, accessPasswordHash, sessionSecret: _secret, ...rest } = this.settings;
+    return { ...rest, accessPasswordSet: accessPasswordHash !== '' };
   }
 
   get file(): string {
@@ -147,6 +161,21 @@ export class ConfigStore {
     this.settings = { ...this.settings, ...patch };
     await this.persist();
     return this.get();
+  }
+
+  /** Make sure the cookie key exists, so a password can be set later. */
+  async ensureSessionSecret(): Promise<void> {
+    if (this.settings.sessionSecret !== '') return;
+    await this.update({ sessionSecret: randomBytes(32).toString('hex') });
+  }
+
+  /** Set or remove the access password. A new secret logs other devices out. */
+  async setAccessPassword(password: string): Promise<void> {
+    const text = password.trim();
+    await this.update({
+      accessPasswordHash: text === '' ? '' : hashPassword(text),
+      sessionSecret: randomBytes(32).toString('hex'),
+    });
   }
 
   async setArl(arl: string): Promise<void> {
@@ -169,11 +198,18 @@ export class ConfigStore {
     try {
       const parsed: unknown = JSON.parse(text);
       const { patch } = parseSettingsPatch(parsed);
-      const storedArl = (parsed as { arl?: unknown }).arl;
+      const stored = parsed as {
+        arl?: unknown;
+        accessPasswordHash?: unknown;
+        sessionSecret?: unknown;
+      };
       this.settings = {
         ...DEFAULT_SETTINGS,
         ...patch,
-        arl: typeof storedArl === 'string' ? storedArl.trim() : '',
+        arl: typeof stored.arl === 'string' ? stored.arl.trim() : '',
+        accessPasswordHash:
+          typeof stored.accessPasswordHash === 'string' ? stored.accessPasswordHash : '',
+        sessionSecret: typeof stored.sessionSecret === 'string' ? stored.sessionSecret : '',
       };
     } catch {
       this.settings = { ...DEFAULT_SETTINGS };

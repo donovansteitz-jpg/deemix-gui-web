@@ -18,12 +18,16 @@ export interface SharedPlaylist {
   trackCount: number;
   tracks: SharedTrack[];
   createdAt: string;
+  /** ISO time when the link stops working, or null when it never expires. */
+  expiresAt: string | null;
 }
 
 export interface NewShare {
   title: string;
   creator?: string;
   cover?: string;
+  /** ISO time when the link stops working. Omit for a link that never expires. */
+  expiresAt?: string | null;
   tracks: SharedTrack[];
 }
 
@@ -50,6 +54,25 @@ export class ShareStore {
     return this.items.get(id);
   }
 
+  /** Every share, newest first. The caller hides the track list. */
+  list(): SharedPlaylist[] {
+    return Array.from(this.items.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** Remove one share. Returns false when the id is unknown. */
+  async remove(id: string): Promise<boolean> {
+    if (!this.items.delete(id)) return false;
+    await this.persist();
+    return true;
+  }
+
+  /** True when the share had an expiry time and that time has passed. */
+  static expired(share: SharedPlaylist, now = Date.now()): boolean {
+    if (share.expiresAt === null) return false;
+    const time = Date.parse(share.expiresAt);
+    return Number.isFinite(time) && time <= now;
+  }
+
   async create(input: NewShare): Promise<SharedPlaylist> {
     const share: SharedPlaylist = {
       id: randomBytes(9).toString('base64url'),
@@ -59,6 +82,7 @@ export class ShareStore {
       trackCount: input.tracks.length,
       tracks: input.tracks.map((track) => ({ ...track })),
       createdAt: new Date().toISOString(),
+      expiresAt: input.expiresAt ?? null,
     };
 
     this.items.set(share.id, share);
@@ -112,6 +136,7 @@ export class ShareStore {
           trackCount: tracks.length,
           tracks,
           createdAt: typeof share.createdAt === 'string' ? share.createdAt : new Date().toISOString(),
+          expiresAt: typeof share.expiresAt === 'string' ? share.expiresAt : null,
         });
       }
     } catch {

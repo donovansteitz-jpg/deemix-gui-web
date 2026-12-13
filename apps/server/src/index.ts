@@ -16,6 +16,7 @@ const port = Number(process.env.PORT ?? 6595);
 const host = process.env.HOST?.trim() || '0.0.0.0';
 
 const store = await ConfigStore.open();
+await store.ensureSessionSecret();
 const settings = store.get();
 
 try {
@@ -30,6 +31,7 @@ const library = new Library(() => store.get().downloadDir);
 const queue = new QueueManager({
   adapter,
   getSettings: () => store.get(),
+  persistPath: path.join(path.dirname(store.file), 'queue.json'),
   onSaved: (files) => {
     void library.addFiles(files).catch((error: unknown) => {
       console.error('[library] Cannot index new files:', error);
@@ -38,6 +40,7 @@ const queue = new QueueManager({
 });
 const shares = await ShareStore.open(path.dirname(store.file));
 const app = createApp({ store, queue, deezer, library, shares, webDistPath });
+await queue.restore();
 
 const indexed = await library.scan().catch((error: unknown) => {
   console.warn('[library] Cannot read the download folder:', error);
@@ -49,6 +52,11 @@ const server = app.listen(port, host, () => {
   console.log(`deemix-gui-web listening on http://${host}:${port}`);
   console.log(`config file: ${store.file}`);
   console.log(`download directory: ${settings.downloadDir}`);
+  console.log(
+    settings.accessPasswordHash === ''
+      ? 'access: this machine only. Set an access password to use other devices.'
+      : 'access: password required from other devices.',
+  );
   void adapter.isAvailable().then((ready) => {
     console.log(ready ? `deemix CLI ready: ${settings.deemixBin}` : `deemix CLI not found: ${settings.deemixBin}`);
   });
@@ -59,8 +67,7 @@ const shutdown = (signal: string): void => {
   if (closing) return;
   closing = true;
   console.log(`[server] ${signal} received, shutting down`);
-  queue.shutdown();
-  server.close(() => process.exit(0));
+  void queue.shutdown().finally(() => server.close(() => process.exit(0)));
   const timer = setTimeout(() => process.exit(0), 5_000);
   timer.unref();
 };

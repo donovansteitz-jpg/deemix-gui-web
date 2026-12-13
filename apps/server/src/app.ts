@@ -2,6 +2,13 @@ import { existsSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import {
+  ACCESS_COOKIE,
+  ACCESS_COOKIE_OPTIONS,
+  accessToken,
+  isUnlocked,
+  verifyPassword,
+} from './access.js';
 import { BrowserArlError, findBrowserArl } from './config/browserArl.js';
 import { parseSettingsPatch, type ConfigStore } from './config/store.js';
 import { DeezerApi, DeezerError } from './deezer/client.js';
@@ -10,7 +17,7 @@ import type { Library } from './library/library.js';
 import { QueueError, type QueueManager } from './queue/queueManager.js';
 import { ArchiveError, sendZip } from './queue/zip.js';
 import type { NewQueueItem } from './queue/types.js';
-import type { NewShare, ShareStore, SharedTrack } from './shares/store.js';
+import { ShareStore, type NewShare, type SharedTrack } from './shares/store.js';
 
 export interface AppOptions {
   store: ConfigStore;
@@ -34,6 +41,78 @@ const SEARCH_TYPES: SearchType[] = ['all', 'track', 'album', 'artist', 'playlist
 const COVER_HOSTS = ['dzcdn.net', 'deezer.com'];
 /** Playlists are shared as links, so the limit only guards the JSON body. */
 const SHARE_TRACK_LIMIT = 500;
+const DEEZER_KINDS = ['track', 'album', 'playlist', 'artist'] as const;
+type DeezerKind = (typeof DEEZER_KINDS)[number];
+
+/** Find the kind and id inside a Deezer link, for example .../track/3135556. */
+function deezerTarget(value: string): { kind: DeezerKind; id: number } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if (parsed.hostname !== 'deezer.com' && !parsed.hostname.endsWith('.deezer.com')) return null;
+
+  const parts = parsed.pathname.split('/').filter((part) => part !== '');
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const kind = parts[i];
+    const rawId = parts[i + 1];
+    if (!kind || !rawId) continue;
+    if (!(DEEZER_KINDS as readonly string[]).includes(kind)) continue;
+    if (!/^\d{1,20}$/.test(rawId)) continue;
+    return { kind: kind as DeezerKind, id: Number(rawId) };
+  }
+  return null;
+}
+
+/** Names for links that arrived without a title, so the queue shows a song, not a URL. */
+async function fillMissingTitles(deezer: DeezerApi, items: NewQueueItem[]): Promise<void> {
+  const missing = items.filter((item) => item.title === undefined).slice(0, 20);
+  if (missing.length === 0) return;
+
+  const work = missing.map(async (item) => {
+    const target = deezerTarget(item.url);
+    if (target === null) return;
+    try {
+      if (target.kind === 'track') {
+        const track = await deezer.track(target.id);
+        item.title = `${track.title}${track.artist === '' ? '' : ` — ${track.artist}`}`.slice(0, 200);
+        if (item.cover === undefined && track.cover) item.cover = track.cover;
+      } else if (target.kind === 'album') {
+        const album = await deezer.album(target.id);
+        item.title = `${album.artist === '' ? '' : `${album.artist} — `}${album.title}`.slice(0, 200);
+        if (item.cover === undefined && album.cover) item.cover = album.cover;
+      } else if (target.kind === 'playlist') {
+        const playlist = await deezer.playlist(target.id);
+        item.title = playlist.title.slice(0, 200);
+        if (item.cover === undefined && playlist.cover) item.cover = playlist.cover;
+      } else {
+        const artist = await deezer.artist(target.id);
+        item.title = artist.name.slice(0, 200);
+        if (item.cover === undefined && artist.picture) item.cover = artist.picture;
+      }
+    } catch {
+      // Deezer did not answer. Keep the URL as the title.
+    }
+  });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, 4_000);
+    timer.unref?.();
+  });
+  await Promise.race([Promise.all(work).then(() => undefined), timeout]);
+  if (timer !== undefined) clearTimeout(timer);
+}
+
+/** The API paths that work without the access password. */
+function isPublicApi(req: Request, path: string): boolean {
+  if (req.method === 'GET' && path === '/api/access') return true;
+  if (req.method === 'POST' && path === '/api/access/login') return true;
+  // A share link is readable by anyone who has it, even on a locked server.
+  return req.method === 'GET' && /^\/api\/shares\/[A-Za-z0-9_-]+$/.test(path);
+}
 
 function isDeezerUrl(value: string): boolean {
   let parsed: URL;
@@ -122,6 +201,76 @@ export function createApp(options: AppOptions): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
+
+  /* ------------------------------ access gate ---------------------------- */
+
+  app.use('/api', (req, res, next) => {
+    const path = req.originalUrl.split('?')[0] ?? '';
+    if (isPublicApi(req, path)) return next();
+    if (isUnlocked(req, store.get())) return next();
+    res.status(401).json({
+      code: 'locked',
+      error:
+        'This app is locked for other devices. Enter the access password, or open it on the computer that runs the server.',
+    });
+  });
+
+  /** Does the browser need a password? Loopback clients never do. */
+  app.get('/api/access', (req, res) => {
+    const settings = store.get();
+    res.json({
+      passwordRequired: settings.accessPasswordHash !== '',
+      unlocked: isUnlocked(req, settings),
+    });
+  });
+
+  app.post(
+    '/api/access/login',
+    asyncHandler(async (req, res) => {
+      const settings = store.get();
+      if (settings.accessPasswordHash === '') {
+        res.status(400).json({ error: 'This app has no access password.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (!verifyPassword(password, settings.accessPasswordHash)) {
+        res.status(401).json({ error: 'Wrong password.' });
+        return;
+      }
+
+      res.cookie(ACCESS_COOKIE, accessToken(settings.sessionSecret), ACCESS_COOKIE_OPTIONS);
+      res.json({ passwordRequired: true, unlocked: true });
+    }),
+  );
+
+  /** Set or remove the password that other devices must type. Empty removes it. */
+  app.put(
+    '/api/access/password',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.password !== 'string') {
+        res.status(400).json({ error: 'Provide the password as a string.' });
+        return;
+      }
+
+      const password = body.password.trim();
+      if (password !== '' && (password.length < 8 || password.length > 200)) {
+        res.status(400).json({ error: 'Use a password of 8 to 200 characters.' });
+        return;
+      }
+
+      await store.setAccessPassword(password);
+      const settings = store.get();
+      if (password === '') {
+        res.clearCookie(ACCESS_COOKIE, { path: '/' });
+      } else {
+        res.cookie(ACCESS_COOKIE, accessToken(settings.sessionSecret), ACCESS_COOKIE_OPTIONS);
+      }
+      res.json({ passwordRequired: password !== '', unlocked: true });
+    }),
+  );
 
   /* ------------------------------- auth ---------------------------------- */
 
@@ -382,15 +531,31 @@ export function createApp(options: AppOptions): express.Express {
     }
 
     if (tracks.length === 0) errors.push('The share needs at least one Deezer link.');
+    // 0 or missing keeps the link forever; 1 to 365 sets a last day.
+    const rawDays = payload.expiresInDays ?? 0;
+    let expiresAt: string | null = null;
+    if (typeof rawDays !== 'number' || !Number.isInteger(rawDays) || rawDays < 0 || rawDays > 365) {
+      errors.push('expiresInDays must be a whole number from 0 to 365.');
+    } else if (rawDays > 0) {
+      expiresAt = new Date(Date.now() + rawDays * 86_400_000).toISOString();
+    }
+
     if (errors.length > 0 || !title) return { value: null, errors };
 
-    const value: NewShare = { title, tracks };
+    const value: NewShare = { title, tracks, expiresAt };
     const creator = readMeta(payload.creator);
     const cover = readCover(payload.cover);
     if (creator) value.creator = creator;
     if (cover) value.cover = cover;
     return { value, errors };
   };
+
+  /** The owner can see every link and remove the ones that should stop working. */
+  app.get('/api/shares', (_req, res) => {
+    res.json({
+      shares: shares.list().map(({ tracks: _tracks, ...rest }) => rest),
+    });
+  });
 
   /** Create a link that holds only Deezer track links. No audio leaves the server. */
   app.post(
@@ -416,7 +581,21 @@ export function createApp(options: AppOptions): express.Express {
       res.status(404).json({ error: 'This share link is not valid.' });
       return;
     }
+    if (ShareStore.expired(share)) {
+      res.status(410).json({ error: 'This share link has expired. Ask for a new one.' });
+      return;
+    }
     res.json({ share });
+  });
+
+  app.delete('/api/shares/:id', (req, res, next) => {
+    void shares.remove(req.params.id).then((removed) => {
+      if (!removed) {
+        res.status(404).json({ error: 'This share link is not valid.' });
+        return;
+      }
+      res.status(204).end();
+    }, next);
   });
 
   /* -------------------------------- queue -------------------------------- */
@@ -425,7 +604,7 @@ export function createApp(options: AppOptions): express.Express {
     res.json(queue.snapshot());
   });
 
-  app.post('/api/queue', (req, res) => {
+  app.post('/api/queue', (req, res, next) => {
     if (store.get().arl === '') {
       res.status(401).json({ error: 'Log in with your Deezer ARL before adding downloads.' });
       return;
@@ -435,7 +614,11 @@ export function createApp(options: AppOptions): express.Express {
       res.status(400).json({ error: 'Invalid download request.', details: errors });
       return;
     }
-    res.status(201).json({ items: queue.enqueue(items) });
+
+    fillMissingTitles(deezer, items).then(
+      () => res.status(201).json({ items: queue.enqueue(items) }),
+      next,
+    );
   });
 
   app.post('/api/queue/pause', (_req, res) => {
