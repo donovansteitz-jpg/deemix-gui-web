@@ -2,6 +2,7 @@
   "name": "deemix-gui-web",
   "version": "1.0.0",
   "private": true,
+  "license": "GPL-3.0-or-later",
   "description": "Web GUI for the deemix command line downloader",
   "engines": {
     "node": ">=20.19.2"

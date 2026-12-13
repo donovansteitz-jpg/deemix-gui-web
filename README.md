@@ -95,3 +95,9 @@ pnpm test
 - downloads: `~/Music/deemix` (you can change it in settings)
 
 `DEEMIX_GUI_DATA_DIR` changes the settings folder. `DEEMIX_DATA_DIR` changes the folder that deemix uses.
+
+## License
+
+GNU General Public License, version 3 or any later version (GPL-3.0-or-later). See [LICENSE](LICENSE).
+
+[deemix](https://gitlab.com/remixdev/deemix-py) uses the same license, so this app and deemix fit together. If you distribute a changed version, you must share your changes under the same license.
