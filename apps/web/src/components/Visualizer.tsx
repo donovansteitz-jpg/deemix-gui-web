@@ -111,9 +111,17 @@ const PRESET_INTERVAL_MS = 10_000;
 /** Seconds to blend from the old preset into the new one. */
 const PRESET_BLEND_SECONDS = 2.4;
 
+/** A preset is usable only when it is an object with base values. */
+function isPreset(value: unknown): value is ButterchurnPreset {
+  if (typeof value !== 'object' || value === null) return false;
+  const baseVals = (value as ButterchurnPreset).baseVals;
+  return typeof baseVals === 'object' && baseVals !== null;
+}
+
 /** Keep only the presets rated 5 of 5, in a stable order. */
 function topRatedPresets(presets: Record<string, ButterchurnPreset>): PresetEntry[] {
   return Object.entries(presets)
+    .filter(([, preset]) => isPreset(preset))
     .map(([name, preset]) => ({ name, preset, rating: Number(preset.baseVals?.rating) || 0 }))
     .filter((entry) => entry.rating >= 5)
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -298,6 +306,9 @@ export class MilkdropRenderer {
   private beatFloor = 0;
   private lastBeat = 0;
   private lastChange = 0;
+  private badPresets = new Set<string>();
+  private currentPreset: string | null = null;
+  private renderErrors = 0;
 
   constructor(canvas: HTMLCanvasElement, getAnalyser: () => AnalyserNode | null) {
     this.canvas = canvas;
@@ -348,14 +359,53 @@ export class MilkdropRenderer {
     }
   }
 
+  /** Use the old look when no preset can draw. */
+  private giveUp(): void {
+    this.visualizer = null;
+    this.currentPreset = null;
+    this.failed = true;
+    this.useFallback();
+  }
+
+  /** Find the next preset that did not fail in this session. */
+  private nextPreset(): PresetEntry | null {
+    for (let step = 0; step < this.presets.length; step += 1) {
+      this.presetIndex = (this.presetIndex + 1) % this.presets.length;
+      const entry = this.presets[this.presetIndex];
+      if (entry && !this.badPresets.has(entry.name)) return entry;
+    }
+    return null;
+  }
+
+  /** Skip a preset that failed and show the next one, or use the old look. */
+  private rejectPreset(name: string, reason: unknown): void {
+    this.badPresets.add(name);
+    this.currentPreset = null;
+    this.renderErrors = 0;
+    console.warn(`MilkDrop preset "${name}" failed. It is skipped.`, reason);
+    if (this.badPresets.size >= this.presets.length) {
+      this.giveUp();
+      return;
+    }
+    this.showNextPreset(0);
+  }
+
   /** Move to the next top-rated preset and blend into it. */
   private showNextPreset(blend: number): void {
     const visualizer = this.visualizer;
-    if (!visualizer || this.presets.length === 0) return;
-    this.presetIndex = (this.presetIndex + 1) % this.presets.length;
-    const entry = this.presets[this.presetIndex];
-    if (!entry) return;
-    visualizer.loadPreset(entry.preset, blend);
+    if (!visualizer) return;
+    const entry = this.nextPreset();
+    if (!entry) {
+      this.giveUp();
+      return;
+    }
+    try {
+      visualizer.loadPreset(entry.preset, blend);
+      this.currentPreset = entry.name;
+      this.renderErrors = 0;
+    } catch (reason) {
+      this.rejectPreset(entry.name, reason);
+    }
   }
 
   /** Change preset on a bass peak, about once every ten seconds. */
@@ -378,7 +428,17 @@ export class MilkdropRenderer {
 
   frame(time: number, bands: Bands, hue: number): void {
     if (this.visualizer) {
-      this.visualizer.render();
+      const visualizer = this.visualizer;
+      const name = this.currentPreset;
+      try {
+        visualizer.render();
+        this.renderErrors = 0;
+      } catch (reason) {
+        this.renderErrors += 1;
+        // Three failed frames in a row mean this preset cannot draw.
+        if (name && this.renderErrors >= 3) this.rejectPreset(name, reason);
+        return;
+      }
       this.trackBeat(time * 1000, bands.bass);
       return;
     }
