@@ -7,5 +7,7 @@ dist/
 .tmp/
 coverage/
 data/
+apps/desktop/server/
+apps/desktop/release/
 /*.png
 /*.mp3

@@ -1,0 +1,41 @@
+appId: com.deemixguiweb.desktop
+productName: deemix-gui-web
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - package.json
+
+extraResources:
+  - from: server
+    to: server
+  - from: ../web/dist
+    to: web/dist
+  - from: ../../LICENSE
+    to: LICENSE
+
+asar: true
+
+win:
+  target:
+    - nsis
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+
+mac:
+  target:
+    - dmg
+  category: public.app-category.music
+
+linux:
+  target:
+    - AppImage
+  category: AudioVideo
+  executableName: deemix-gui-web
