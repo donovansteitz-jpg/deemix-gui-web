@@ -48,7 +48,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   downloadDir: path.join(os.homedir(), 'Music', 'deemix'),
   deemixBin: defaultDeemixBin(),
   deemixConfigDir: defaultDeezerConfigDir(),
-  bitrate: '320',
+  // Free Deezer accounts cannot download 320 kbps, so start with 128.
+  bitrate: '128',
   maxConcurrency: 2,
   arl: '',
   accessPasswordHash: '',
