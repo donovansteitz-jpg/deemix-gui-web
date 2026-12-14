@@ -12,7 +12,7 @@ import type { NewQueueItem } from './queue/types.js';
 import { ShareStore } from './shares/store.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const webDistPath = path.resolve(here, '../../web/dist');
+const webDistPath = process.env.WEB_DIST?.trim() || path.resolve(here, '../../web/dist');
 
 const port = Number(process.env.PORT ?? 6595);
 const host = process.env.HOST?.trim() || '0.0.0.0';

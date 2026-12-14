@@ -101,6 +101,8 @@ test('access state and settings hide the secrets', async (t) => {
 
   const settings = (await (await fetch(`${base}/api/settings`)).json()) as Record<string, unknown>;
   assert.equal(settings.accessPasswordSet, false);
+  // A free Deezer account cannot download 320 kbps, so a new install starts at 128.
+  assert.equal(settings.bitrate, '128');
   assert.equal('arl' in settings, false);
   assert.equal('accessPasswordHash' in settings, false);
   assert.equal('sessionSecret' in settings, false);

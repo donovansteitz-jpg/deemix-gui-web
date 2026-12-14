@@ -15,6 +15,8 @@
     "start": "pnpm --filter @deemix-gui-web/server start",
     "dev": "pnpm -r --parallel dev",
     "dev:server": "pnpm --filter @deemix-gui-web/server dev",
-    "dev:web": "pnpm --filter @deemix-gui-web/web dev"
+    "dev:web": "pnpm --filter @deemix-gui-web/web dev",
+    "desktop": "pnpm build && pnpm --filter @deemix-gui-web/desktop build && pnpm --filter @deemix-gui-web/desktop start",
+    "desktop:pack": "pnpm --filter @deemix-gui-web/desktop pack:linux"
   }
 }

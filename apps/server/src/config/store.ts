@@ -37,11 +37,19 @@ function defaultDeezerConfigDir(): string {
   return path.join(base, 'deemix');
 }
 
+/** A desktop build passes the deemix it carries in this variable. */
+function defaultDeemixBin(): string {
+  const fromEnv = process.env.DEEMIX_BIN?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  return 'deemix';
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   downloadDir: path.join(os.homedir(), 'Music', 'deemix'),
-  deemixBin: 'deemix',
+  deemixBin: defaultDeemixBin(),
   deemixConfigDir: defaultDeezerConfigDir(),
-  bitrate: '320',
+  // Free Deezer accounts cannot download 320 kbps, so start with 128.
+  bitrate: '128',
   maxConcurrency: 2,
   arl: '',
   accessPasswordHash: '',
@@ -206,6 +214,12 @@ export class ConfigStore {
       this.settings = {
         ...DEFAULT_SETTINGS,
         ...patch,
+        // A config written before the app carried deemix holds the bare name, so
+        // let the bundled program win over it.
+        deemixBin:
+          patch.deemixBin === undefined || patch.deemixBin === 'deemix'
+            ? DEFAULT_SETTINGS.deemixBin
+            : patch.deemixBin,
         arl: typeof stored.arl === 'string' ? stored.arl.trim() : '',
         accessPasswordHash:
           typeof stored.accessPasswordHash === 'string' ? stored.accessPasswordHash : '',

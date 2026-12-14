@@ -1,0 +1,27 @@
+{
+  "name": "@deemix-gui-web/desktop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Desktop shell for deemix-gui-web",
+  "author": "deemix-gui-web contributors",
+  "license": "GPL-3.0-or-later",
+  "main": "dist/main.js",
+  "scripts": {
+    "build:web": "pnpm --filter @deemix-gui-web/web build",
+    "build:runtime": "node scripts/build-runtime.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-server.mjs",
+    "start": "electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pack:linux": "pnpm run build:web && pnpm run build && pnpm run build:runtime && electron-builder --linux dir",
+    "dist:win": "pnpm run build:web && pnpm run build && pnpm run build:runtime && electron-builder --win nsis",
+    "dist:mac": "pnpm run build:web && pnpm run build && pnpm run build:runtime && electron-builder --mac dmg"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.1",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.3"
+  }
+}
