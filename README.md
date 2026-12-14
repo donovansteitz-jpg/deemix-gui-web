@@ -39,7 +39,7 @@ pnpm --filter @deemix-gui-web/desktop dist:mac
 
 Both commands first run `scripts/build-runtime.mjs`. It downloads a standalone Python, installs deemix into it, packs the two with PyInstaller, and adds a static ffmpeg. The result is in `apps/desktop/runtime` and electron-builder copies it into the app.
 
-GitHub Actions does the same on `windows-latest`, `macos-latest` (Apple Silicon) and `macos-15-intel` (Intel). The workflow `.github/workflows/desktop-installers.yml` runs the Windows installer, mounts the macOS images, then checks the bundled deemix and ffmpeg inside them. It keeps each installer as an artifact and makes no release. Start it by hand from the Actions tab, or let a change under `apps/` start it. The files are not signed, so Windows and macOS ask for a confirmation on the first start.
+GitHub Actions does the same on `windows-latest`, `macos-latest` (Apple Silicon) and `macos-15-intel` (Intel). The workflow `.github/workflows/desktop-installers.yml` runs the Windows installer, mounts the macOS images, then checks the bundled deemix and ffmpeg inside them. It keeps each installer as an artifact. Start it by hand from the Actions tab, or let a change under `apps/` start it. A `v*` tag, for example `v1.0.0`, makes a GitHub release with the three installers. The files are not signed, so Windows and macOS ask for a confirmation on the first start.
 
 ## Install
 
