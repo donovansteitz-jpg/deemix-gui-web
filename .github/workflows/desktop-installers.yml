@@ -1,0 +1,135 @@
+name: Desktop installers
+
+# Builds the Windows installer and both macOS images on their own systems, so
+# the bundled deemix, Python and ffmpeg are proven there. The installers are kept
+# as artifacts. Nothing is pushed and no release is made.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/desktop-installers.yml
+      - apps/desktop/**
+      - apps/server/**
+      - apps/web/**
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+  pull_request:
+    paths:
+      - .github/workflows/desktop-installers.yml
+      - apps/desktop/**
+      - apps/server/**
+      - apps/web/**
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows installer
+            script: dist:win
+            artifact: windows
+          - os: macos-latest
+            name: macOS image (Apple Silicon)
+            script: dist:mac
+            artifact: macos
+          # macos-latest is arm64. This is the standard Intel macOS 15 runner,
+          # for the x64 dmg. It is the last x64 image, until August 2027.
+          - os: macos-15-intel
+            name: macOS image (Intel)
+            script: dist:mac
+            artifact: macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # The downloads and the PyInstaller work take a few minutes. They change
+      # only with the script, so keep them between runs of the same system.
+      - name: Cache the bundled tools
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/.cache
+          key: ${{ runner.os }}-${{ runner.arch }}-runtime-${{ hashFiles('apps/desktop/scripts/build-runtime.mjs') }}
+
+      # The image is not signed: there is no certificate in this repository.
+      - name: Build the installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: pnpm --filter @deemix-gui-web/desktop ${{ matrix.script }}
+
+      # Work on the file that is kept as an artifact, not on the build folder.
+      # The tools run with an empty PATH, so a Python or ffmpeg from the system
+      # cannot hide a broken bundle.
+      - name: Install the Windows installer and check its tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: apps/desktop
+        run: |
+          $installer = Get-ChildItem release -Filter *.exe | Select-Object -First 1
+          if ($null -eq $installer) { throw 'No installer in release.' }
+          Write-Host "Install $($installer.Name)"
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "The installer stopped with exit code $($install.ExitCode)." }
+          $runtime = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter runtime.json -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\resources\\runtime\\runtime\.json$' } |
+            Select-Object -First 1
+          if ($null -eq $runtime) { throw 'The installed app has no bundled runtime.' }
+          node scripts/verify-runtime.mjs $runtime.DirectoryName
+
+      - name: Mount the macOS image and check its tools
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          shopt -s nullglob
+          dmgs=(release/*.dmg)
+          if [ ${#dmgs[@]} -eq 0 ]; then
+            echo "No image in release." >&2
+            exit 1
+          fi
+          echo "Mount ${dmgs[0]}"
+          mount=$(mktemp -d /tmp/deemix-dmg.XXXXXX)
+          hdiutil attach "${dmgs[0]}" -nobrowse -readonly -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          apps=("$mount"/*.app)
+          if [ ${#apps[@]} -eq 0 ]; then
+            echo "No app in the image." >&2
+            exit 1
+          fi
+          runtime="${apps[0]}/Contents/Resources/runtime"
+          echo "Runtime: $runtime"
+          node scripts/verify-runtime.mjs "$runtime"
+
+      - name: Keep the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: deemix-gui-web-${{ matrix.artifact }}-${{ runner.arch }}
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.dmg
+            apps/desktop/runtime/runtime.json
+          if-no-files-found: error
+          compression-level: 0
